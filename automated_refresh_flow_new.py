@@ -269,31 +269,59 @@ def ensure_project_configs_elvis_project_name_column(cur):
         raise
 
 
+def ensure_project_configs_rail_station_goals_column(cur):
+    """
+    Add RAIL_STATION_GOALS to PROJECT_CONFIGS when missing.
+    Default FALSE keeps existing projects (including Oahu sibling-rail) unchanged.
+    When TRUE, one Sync writes bus tables plus rail_ tables in the same schema.
+    """
+    try:
+        cur.execute(
+            f"ALTER TABLE {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS "
+            f"ADD COLUMN IF NOT EXISTS RAIL_STATION_GOALS BOOLEAN DEFAULT FALSE"
+        )
+    except Exception as e:
+        low = str(e).lower()
+        # Snowflake reports an existing column as "ambiguous column name".
+        if (
+            "already exists" in low
+            or "duplicate column" in low
+            or "already contains" in low
+            or "ambiguous column name" in low
+        ):
+            return
+        if "does not exist" in low and "table" in low:
+            return
+        raise
+
+
 def load_projects_from_db():
     conn = create_snowflake_connection()
     cur = conn.cursor()
     ensure_project_configs_elvis_project_name_column(cur)
+    ensure_project_configs_rail_station_goals_column(cur)
 
     query = f"""
     SELECT
-        PROJECT_NAME,
-        BASE_SCHEMA,
-        ELVIS_DATABASE,
-        ELVIS_TABLE,
-        MAIN_DATABASE,
-        MAIN_TABLE,
-        DETAILS_FILE_NAME,
-        CR_FILE_NAME,
-        KINGELVIS_FILE_NAME,
-        ELVIS_PROJECT_NAME
-    FROM {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS
-    WHERE IS_ACTIVE = TRUE
+        pc.PROJECT_NAME,
+        pc.BASE_SCHEMA,
+        pc.ELVIS_DATABASE,
+        pc.ELVIS_TABLE,
+        pc.MAIN_DATABASE,
+        pc.MAIN_TABLE,
+        pc.DETAILS_FILE_NAME,
+        pc.CR_FILE_NAME,
+        pc.KINGELVIS_FILE_NAME,
+        pc.ELVIS_PROJECT_NAME,
+        COALESCE(pc.RAIL_STATION_GOALS, FALSE) AS RAIL_STATION_GOALS
+    FROM {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS pc
+    WHERE pc.IS_ACTIVE = TRUE
     """
     cur.execute(query)
     projects = {}
     for row in cur.fetchall():
         (project, schema, elvis_db, elvis_table, main_db, main_table,
-         details_file, cr_file, king_file, elvis_project_name) = row
+         details_file, cr_file, king_file, elvis_project_name, rail_station_goals) = row
         slug = (elvis_project_name or "").strip() if elvis_project_name is not None else ""
         projects[project] = {
             "schema": schema,
@@ -307,6 +335,7 @@ def load_projects_from_db():
                 "kingelvis": king_file
             },
             "elvis_project_name": slug or None,
+            "rail_station_goals": bool(rail_station_goals),
         }
 
     # Load time period config from PROJECT_TIME_PERIODS + PROJECT_TIME_MAPPING (if tables exist)
@@ -767,18 +796,109 @@ def cats_rail_partner(project_name):
     return None
 
 
+def rail_station_goals_enabled(project_name) -> bool:
+    """True when Edit Project Configs has Rail Station Goals turned on."""
+    if is_rail_project(project_name):
+        return False
+    cfg = PROJECTS.get(project_name) or {}
+    return bool(cfg.get("rail_station_goals"))
+
+
+def embedded_rail_enabled(project_name) -> bool:
+    """
+    True when one Sync should also write rail_ tables in the bus schema.
+
+    Covers:
+    - Legacy CATS (sibling RAIL project + name match)
+    - New toggle: PROJECT_CONFIGS.RAIL_STATION_GOALS (e.g. SMART_CA_OD)
+    """
+    if is_rail_project(project_name):
+        return False
+    return bool(cats_rail_partner(project_name) or rail_station_goals_enabled(project_name))
+
+
+def embedded_rail_cr_source(project_name):
+    """
+    CR / details files used for embedded rail_ tables.
+
+    Returns (time_config_project, files_dict) or (None, None).
+    Prefers a sibling RAIL project when present (CATS); otherwise the bus
+    project's own CR (Rail Station Goals toggle).
+    """
+    partner = cats_rail_partner(project_name)
+    if partner and PROJECTS.get(partner):
+        return partner, PROJECTS[partner]["files"]
+    if rail_station_goals_enabled(project_name) and PROJECTS.get(project_name):
+        return project_name, PROJECTS[project_name]["files"]
+    return None, None
+
+
+REQUIRED_RAIL_CR_SHEETS = (
+    "WkDAY-RAIL",
+    "WkDAY-RailTotal",
+    "WkEND-RAIL",
+    "WkEND-RailTotal",
+)
+
+
+def rail_cr_sheet_status(bucket_name, cr_file_key, s3_client=None):
+    """
+    Check the CR workbook on S3 for the rail goal sheets.
+
+    Returns {"file_found": bool, "missing": [sheet, ...], "error": str|None}.
+    file_found=False means the CR could not be opened (wrong name / not uploaded).
+    """
+    if not bucket_name or not cr_file_key:
+        return {
+            "file_found": False,
+            "missing": list(REQUIRED_RAIL_CR_SHEETS),
+            "error": "No S3 bucket or CR file name configured.",
+        }
+    client = s3_client or boto3.client(
+        "s3",
+        aws_access_key_id=os.getenv("aws_access_key_id"),
+        aws_secret_access_key=os.getenv("aws_secret_access_key"),
+    )
+    try:
+        response = client.get_object(Bucket=bucket_name, Key=cr_file_key)
+        xl = pd.ExcelFile(BytesIO(response["Body"].read()))
+        present = {str(name).strip() for name in xl.sheet_names}
+    except Exception as exc:
+        return {
+            "file_found": False,
+            "missing": list(REQUIRED_RAIL_CR_SHEETS),
+            "error": str(exc),
+        }
+    return {
+        "file_found": True,
+        "missing": [name for name in REQUIRED_RAIL_CR_SHEETS if name not in present],
+        "error": None,
+    }
+
+
+def missing_rail_cr_sheets(bucket_name, cr_file_key, s3_client=None):
+    """
+    Return names of required rail CR sheets that are missing from the workbook.
+    Empty list means all required rail goal sheets are present.
+    """
+    return rail_cr_sheet_status(bucket_name, cr_file_key, s3_client)["missing"]
+
+
 def _prefix_table_info(table_info, table_prefix):
     if not table_prefix:
         return table_info
     return {sheet: f"{table_prefix}{name}" for sheet, name in table_info.items()}
 
 
-def sync_cr_goals_only(project, schema, table_prefix=None):
+def sync_cr_goals_only(project, schema, table_prefix=None, force_rail_sheets=False):
     """
     Load CR goals into Snowflake when Pilot has no usable survey records.
     Does not change cleaning filters; only runs when the normal survey path
     would have nothing to process. Writes goal/comparison/time tables with
     Collect = 0 and leaves survey-derived reports empty.
+
+    force_rail_sheets: read WkDAY-RAIL / RailTotal sheets even when the project
+    name is not a RAIL sibling (used by Rail Station Goals on a bus project).
     """
     if project not in PROJECTS:
         raise KeyError(f"Project {project!r} is not in the Projects Configuration.")
@@ -811,7 +931,8 @@ def sync_cr_goals_only(project, schema, table_prefix=None):
     )
     cr_file = project_config["files"]["cr"]
 
-    if is_rail_project(project):
+    use_rail_sheets = force_rail_sheets or is_rail_project(project)
+    if use_rail_sheets:
         wkend_overall_df = read_excel_from_s3(bucket_name, cr_file, "WkEND-RAIL")
         wkend_route_df = read_excel_from_s3(bucket_name, cr_file, "WkEND-RailTotal")
         wkday_overall_df = read_excel_from_s3(bucket_name, cr_file, "WkDAY-RAIL")
@@ -1034,8 +1155,8 @@ def sync_cr_goals_only(project, schema, table_prefix=None):
         "LAST SURVEY DATE": "last_survey_date",
     }
 
-    # Rail projects also expose station-wise pages (same CR station goals).
-    if is_rail_project(project):
+    # Rail projects (and embedded rail goals) also expose station-wise pages.
+    if use_rail_sheets:
         dataframes["WkDAY Stationwise Comparison"] = wkday_dir_out.copy()
         dataframes["WkEND Stationwise Comparison"] = wkend_dir_out.copy()
         table_info["WkDAY Stationwise Comparison"] = "wkday_stationwise_comparison"
@@ -1157,7 +1278,7 @@ def fetch_and_process_data(project, schema, table_prefix=None, source_frames=Non
         same_mysql = (
             main_config
             and main_database_name == database_name
-            and cats_rail_partner(project)
+            and embedded_rail_enabled(project)
         )
         if same_mysql:
             loaded = fetch_mysql_tables(database_name, [table_name, main_table_name])
@@ -1288,10 +1409,19 @@ def fetch_and_process_data(project, schema, table_prefix=None, source_frames=Non
             # No usable Pilot surveys — still load CR goals (Collect = 0).
             # Filters/logic above are unchanged; this only replaces the hard stop.
             sync_cr_goals_only(project, schema, table_prefix=table_prefix)
-            if not table_prefix:
+            if not table_prefix and embedded_rail_enabled(project):
                 partner = cats_rail_partner(project)
                 if partner:
-                    sync_cr_goals_only(partner, schema, table_prefix=CATS_RAIL_TABLE_PREFIX)
+                    sync_cr_goals_only(
+                        partner, schema, table_prefix=CATS_RAIL_TABLE_PREFIX
+                    )
+                elif rail_station_goals_enabled(project):
+                    sync_cr_goals_only(
+                        project,
+                        schema,
+                        table_prefix=CATS_RAIL_TABLE_PREFIX,
+                        force_rail_sheets=True,
+                    )
             return "CR_GOALS_ONLY"
         # Rename route surveyed column
         if route_surveyed_code:
@@ -1902,12 +2032,12 @@ def fetch_and_process_data(project, schema, table_prefix=None, source_frames=Non
     stopon_clntid_column=check_all_characters_present(df,stopon_clntid_column_check)
     stopoff_clntid_column_check=['stopoffclntid']
     stopoff_clntid_column=check_all_characters_present(df,stopoff_clntid_column_check)
-    # CATS rail pages reuse these cleaned surveys. Do not download or clean them again.
+    # Embedded rail pages reuse these cleaned surveys. Do not download or clean them again.
     cats_page_weekday = None
     cats_page_weekend = None
     cats_page_time_column = None
     cats_page_stops = None
-    if not table_prefix and cats_rail_partner(project):
+    if not table_prefix and embedded_rail_enabled(project):
         cats_page_weekday = weekday_df.copy()
         cats_page_weekend = weekend_df.copy()
         cats_page_time_column = time_column
@@ -3018,23 +3148,50 @@ def _write_cats_rail_page_tables(
     bucket_name,
     insert_tables,
 ):
-    """Write the CATS rail page tables from surveys that are already cleaned.
+    """Write embedded rail page tables from surveys that are already cleaned.
 
-    This does not download MySQL again and does not run the bus cleaning steps again.
-    It reads the rail sheets and builds the rail page tables in the bus schema.
+    Used by CATS (sibling RAIL project) and by Rail Station Goals (same CR).
+    Does not download MySQL again and does not re-run bus cleaning.
+    Reads rail CR sheets and writes rail_ tables in the bus schema.
     """
-    partner = cats_rail_partner(project)
-    if not partner:
+    time_config_project, files = embedded_rail_cr_source(project)
+    if not files or not time_config_project:
         return None
-    rail_config = PROJECTS.get(partner)
-    if not rail_config:
+
+    missing = missing_rail_cr_sheets(bucket_name, files.get("cr"))
+    if missing:
+        msg = (
+            f"Rail Station Goals is enabled for {project}, but the CR file is missing "
+            f"rail goal sheet(s): {', '.join(missing)}. "
+            "Add WkDAY-RAIL, WkDAY-RailTotal, WkEND-RAIL, and WkEND-RailTotal to the CR, "
+            "then run Sync again."
+        )
+        print(msg)
+        try:
+            st.warning(msg)
+        except Exception:
+            pass
         return None
-    print(f"CATS rail pages: building rail tables in {schema} from the surveys already cleaned.")
-    files = rail_config["files"]
-    wkday_overall_df = read_excel_from_s3(bucket_name, files["cr"], "WkDAY-RAIL")
-    wkend_overall_df = read_excel_from_s3(bucket_name, files["cr"], "WkEND-RAIL")
-    wkday_route_df = read_excel_from_s3(bucket_name, files["cr"], "WkDAY-RailTotal")
-    wkend_route_df = read_excel_from_s3(bucket_name, files["cr"], "WkEND-RailTotal")
+
+    print(
+        f"Embedded rail pages: building rail_ tables in {schema} "
+        f"(source project={time_config_project}) from surveys already cleaned."
+    )
+    try:
+        wkday_overall_df = read_excel_from_s3(bucket_name, files["cr"], "WkDAY-RAIL")
+        wkend_overall_df = read_excel_from_s3(bucket_name, files["cr"], "WkEND-RAIL")
+        wkday_route_df = read_excel_from_s3(bucket_name, files["cr"], "WkDAY-RailTotal")
+        wkend_route_df = read_excel_from_s3(bucket_name, files["cr"], "WkEND-RailTotal")
+    except Exception as exc:
+        msg = (
+            f"Rail Station Goals is enabled for {project}, but rail CR goals could not be read: {exc}"
+        )
+        print(msg)
+        try:
+            st.warning(msg)
+        except Exception:
+            pass
+        return None
     if stops_df is None:
         stops_df = read_excel_from_s3(bucket_name, files["details"], "STOPS")
     for frame in (wkday_overall_df, wkend_overall_df):
@@ -3064,28 +3221,28 @@ def _write_cats_rail_page_tables(
     weekday_df = filter_surveys_to_rail_cr(weekday_df, rail_routes, rail_stations)
     weekend_df = filter_surveys_to_rail_cr(weekend_df, rail_routes, rail_stations)
     print(
-        f"CATS rail pages: weekday {len(weekday_df)}, weekend {len(weekend_df)}. "
+        f"Embedded rail pages: weekday {len(weekday_df)}, weekend {len(weekend_df)}. "
         "MySQL stayed closed."
     )
 
-    time_period_config = get_time_period_config(partner)
+    time_period_config = get_time_period_config(time_config_project)
     wkday_time_df = create_time_value_df_with_display(
-        wkday_overall_df, weekday_df, time_column, partner, time_period_config
+        wkday_overall_df, weekday_df, time_column, time_config_project, time_period_config
     )
     wkend_time_df = create_time_value_df_with_display(
-        wkend_overall_df, weekend_df, time_column, partner, time_period_config
+        wkend_overall_df, weekend_df, time_column, time_config_project, time_period_config
     )
     wkday_dir_df = create_route_direction_level_df(
-        wkday_overall_df, weekday_df, time_column, partner, time_period_config
+        wkday_overall_df, weekday_df, time_column, time_config_project, time_period_config
     )
     wkend_dir_df = create_route_direction_level_df(
-        wkend_overall_df, weekend_df, time_column, partner, time_period_config
+        wkend_overall_df, weekend_df, time_column, time_config_project, time_period_config
     )
     wkday_comparison_df = create_route_level_df(
-        wkday_overall_df, wkday_route_df, weekday_df, time_column, partner, time_period_config
+        wkday_overall_df, wkday_route_df, weekday_df, time_column, time_config_project, time_period_config
     )
     wkend_comparison_df = create_route_level_df(
-        wkend_overall_df, wkend_route_df, weekend_df, time_column, partner, time_period_config
+        wkend_overall_df, wkend_route_df, weekend_df, time_column, time_config_project, time_period_config
     )
 
     def _fill_difference(frame):
@@ -3105,7 +3262,7 @@ def _write_cats_rail_page_tables(
         "DB_Total": "# of Surveys",
         "Overall_Goal_DIFFERENCE": "Remaining",
     }
-    period_rename = get_time_period_rename_dict(partner) or {}
+    period_rename = get_time_period_rename_dict(time_config_project) or {}
     wkday_comparison_df = wkday_comparison_df.rename(columns={**period_rename, **goal_rename})
     wkend_comparison_df = wkend_comparison_df.rename(columns={**period_rename, **goal_rename})
     wkday_dir_df = wkday_dir_df.rename(columns=period_rename)
@@ -3135,4 +3292,4 @@ def _write_cats_rail_page_tables(
         "WkEND Stationwise Comparison": "wkend_stationwise_comparison",
     }
     insert_tables(dataframes, _prefix_table_info(table_info, CATS_RAIL_TABLE_PREFIX))
-    print(f"CATS rail pages: rail_ tables written in {schema}.")
+    print(f"Embedded rail pages: rail_ tables written in {schema}.")

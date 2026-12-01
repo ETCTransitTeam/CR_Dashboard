@@ -18,7 +18,12 @@ from automated_refresh_flow_new import (
     get_frontend_time_period_columns,
     refresh_projects,
     ensure_project_configs_elvis_project_name_column,
+    ensure_project_configs_rail_station_goals_column,
     cats_rail_partner,
+    embedded_rail_enabled,
+    rail_station_goals_enabled,
+    rail_cr_sheet_status,
+    REQUIRED_RAIL_CR_SHEETS,
     CATS_RAIL_TABLE_PREFIX,
 )
 from automated_sync_flow_utils import (
@@ -430,6 +435,40 @@ def _normalize_required_xlsx(value: str) -> str:
     else:
         base = text
     return f"{base}.xlsx" if base else ""
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_rail_cr_status(bucket, cr_key):
+    """Cached S3 check for the rail goal sheets (avoids re-downloading the CR each rerun)."""
+    return rail_cr_sheet_status(bucket, cr_key)
+
+
+def _render_rail_cr_check(cr_key, ready_hint):
+    """
+    Show the Rail Station Goals CR check result. Never syncs.
+    Returns True when all rail goal sheets are present.
+    """
+    with st.spinner("Checking the CR on S3 for rail goal sheets..."):
+        status = _cached_rail_cr_status(os.getenv("bucket_name"), cr_key)
+    if not status["file_found"]:
+        st.error(
+            f"Could not open the CR file `{cr_key or '(none)'}` on S3. "
+            "Check the CR file name or upload it in File Management."
+        )
+        return False
+    if status["missing"]:
+        found = [s for s in REQUIRED_RAIL_CR_SHEETS if s not in status["missing"]]
+        st.error(
+            f"`{cr_key}` is missing rail goal sheet(s): **{', '.join(status['missing'])}**"
+            + (f"  \nFound: {', '.join(found)}" if found else "")
+            + "  \nAdd them to the CR, upload it, then click **Re-check CR**."
+        )
+        return False
+    st.success(
+        f"🎉 All set! `{cr_key}` has all 4 rail goal sheets "
+        f"({', '.join(REQUIRED_RAIL_CR_SHEETS)}). {ready_hint}"
+    )
+    return True
 
 
 def _display_xlsx_name_only(value: str) -> str:
@@ -1904,8 +1943,9 @@ else:
             st.session_state["cache_key"] = 0
         dataframes = fetch_dataframes_from_snowflake(st.session_state["cache_key"] )
 
-        # Rail pages. Other projects keep reading the rail schema.
-        # CATS reads rail_ tables in the bus schema. One Sync writes both.
+        # Rail pages:
+        # - Oahu-style: sibling "{bus} RAIL" schema, separate Sync Rail
+        # - Embedded (CATS + Rail Station Goals toggle): rail_ tables in bus schema, one Sync
         rail_project_name = None
         rail_schema_name = None
         rail_frames = {}
@@ -1913,11 +1953,21 @@ else:
         rail_weekend_records = None
         rail_has_data = False
         cats_combined = False
-        _rail_pair = paired_rail_project(st.session_state.get("selected_project"), schema_value)
-        _cats_partner = cats_rail_partner(st.session_state.get("selected_project"))
+        rail_goals_warning = None
+        rail_goals_ready = False  # CR rail sheets OK, rail not synced yet
+        _selected_proj =st.session_state.get("selected_project")
+        _rail_pair = paired_rail_project(_selected_proj, schema_value)
+        _cats_partner = cats_rail_partner(_selected_proj)
+        _embedded_rail = embedded_rail_enabled(_selected_proj)
         if _rail_pair:
             rail_project_name, rail_schema_name = _rail_pair
-            cats_combined = bool(_cats_partner)
+            cats_combined = bool(_cats_partner) or rail_station_goals_enabled(_selected_proj)
+        elif _embedded_rail and rail_station_goals_enabled(_selected_proj):
+            # No sibling project: same bus project hosts rail pages via rail_ tables.
+            rail_project_name = str(_selected_proj)
+            rail_schema_name = selected_schema
+            cats_combined = True
+        if rail_project_name:
             _rail_tables = None
             if cats_combined:
                 _rail_tables = (
@@ -1948,6 +1998,30 @@ else:
             except Exception as rail_load_error:
                 print(f"Rail sibling load skipped for {rail_project_name}: {rail_load_error}")
                 rail_frames = {}
+            if rail_station_goals_enabled(_selected_proj) and not rail_has_data:
+                try:
+                    # Live dict: the imported PROJECTS name goes stale after refresh_projects().
+                    import automated_refresh_flow_new as _arf
+                    _cr_key = (_arf.PROJECTS.get(_selected_proj) or {}).get("files", {}).get("cr")
+                    _status = _cached_rail_cr_status(os.getenv("bucket_name"), _cr_key)
+                    if not _status["file_found"]:
+                        rail_goals_warning = (
+                            f"Rail Station Goals is ON, but the CR file `{_cr_key}` could not be "
+                            "opened on S3. Check the CR file name in Edit Project Configs."
+                        )
+                    elif _status["missing"]:
+                        rail_goals_warning = (
+                            "Rail Station Goals is ON, but the CR is missing rail goal sheet(s): "
+                            f"{', '.join(_status['missing'])}. Add them to the CR, then run Sync."
+                        )
+                    else:
+                        rail_goals_ready = True
+                except Exception as _rail_warn_err:
+                    print(f"Rail goals warning skipped: {_rail_warn_err}")
+                    rail_goals_warning = (
+                        "Rail Station Goals is ON, but rail page data is not available yet. "
+                        "Confirm the CR has rail sheets, then run Sync."
+                    )
 
         has_project_data = table_exists(selected_schema, "WKDAY_DIR_COMPARISON")
         print(f"Dataframes fetched. Any data present? {has_project_data}")
@@ -7768,6 +7842,14 @@ else:
                     st.session_state["time_period_config_table"] = None
                     st.rerun()
 
+            _created_rail = st.session_state.pop("create_rail_check", None)
+            if _created_rail:
+                st.markdown(f"**Rail Station Goals check for {_created_rail[0]}**")
+                _render_rail_cr_check(
+                    _created_rail[1],
+                    f"Open **{_created_rail[0]}** and press **Sync** to load the bus and rail pages. 🚆",
+                )
+
             with st.form("add_project_form"):
                 st.caption("All fields in this form are required (trim spaces before save).")
                 project_name = st.text_input("Project Name *")
@@ -7788,6 +7870,19 @@ else:
                         "The path segment in the Elvis heremap URL after the record id, e.g. "
                         "`ac-transit25` in .../elvisheremap/{id}/ac-transit25/lime. "
                         "Letters, digits, period, underscore, hyphen only."
+                    ),
+                )
+
+                st.markdown("---")
+                st.markdown("**Rail Station Goals**")
+                create_rail_station_goals = st.toggle(
+                    "Enable Rail Station Goals (bus + rail in one project)",
+                    value=False,
+                    key="create_rail_station_goals",
+                    help=(
+                        "When ON, one Sync loads bus and rail pages into this project "
+                        "(no separate RAIL project card). Requires CR rail sheets. "
+                        "The CR is checked for them when you save."
                     ),
                 )
 
@@ -7950,6 +8045,7 @@ else:
                         )
                     """)
                     ensure_project_configs_elvis_project_name_column(cur)
+                    ensure_project_configs_rail_station_goals_column(cur)
 
                     duplicate_check_query = f"""
                         SELECT
@@ -7991,9 +8087,10 @@ else:
                             DETAILS_FILE_NAME,
                             CR_FILE_NAME,
                             KINGELVIS_FILE_NAME,
-                            ELVIS_PROJECT_NAME
+                            ELVIS_PROJECT_NAME,
+                            RAIL_STATION_GOALS
                         )
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     """
                     cur.execute(
                         query,
@@ -8008,6 +8105,7 @@ else:
                             cr_file,
                             kingelvis_file,
                             elvis_project_name,
+                            bool(create_rail_station_goals),
                         ),
                     )
                     new_signup_url = app_public_url(
@@ -8275,6 +8373,9 @@ else:
                     refresh_projects()
                     clear_projects_cache()
 
+                    if create_rail_station_goals:
+                        # Shown above the form after the rerun below.
+                        st.session_state["create_rail_check"] = (project_name, cr_file)
                     st.success("✅ Project added successfully")
                     st.balloons()  # celebratory balloons on success
                     time.sleep(2)  # small delay to show success message before rerun
@@ -8328,23 +8429,25 @@ else:
                     """
                 )
                 ensure_project_configs_elvis_project_name_column(cur)
+                ensure_project_configs_rail_station_goals_column(cur)
 
                 cur.execute(
                     f"""
                     SELECT
-                        PROJECT_NAME,
-                        BASE_SCHEMA,
-                        ELVIS_DATABASE,
-                        ELVIS_TABLE,
-                        MAIN_DATABASE,
-                        MAIN_TABLE,
-                        DETAILS_FILE_NAME,
-                        CR_FILE_NAME,
-                        KINGELVIS_FILE_NAME,
-                        ELVIS_PROJECT_NAME,
-                        COALESCE(IS_ACTIVE, TRUE) AS IS_ACTIVE
-                    FROM {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS
-                    ORDER BY PROJECT_NAME
+                        pc.PROJECT_NAME,
+                        pc.BASE_SCHEMA,
+                        pc.ELVIS_DATABASE,
+                        pc.ELVIS_TABLE,
+                        pc.MAIN_DATABASE,
+                        pc.MAIN_TABLE,
+                        pc.DETAILS_FILE_NAME,
+                        pc.CR_FILE_NAME,
+                        pc.KINGELVIS_FILE_NAME,
+                        pc.ELVIS_PROJECT_NAME,
+                        COALESCE(pc.IS_ACTIVE, TRUE) AS IS_ACTIVE,
+                        COALESCE(pc.RAIL_STATION_GOALS, FALSE) AS RAIL_STATION_GOALS
+                    FROM {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS pc
+                    ORDER BY pc.PROJECT_NAME
                     """
                 )
                 rows = cur.fetchall()
@@ -8380,6 +8483,7 @@ else:
                         "KINGELVIS_FILE_NAME": _display_xlsx_name_only(r[8] or ""),
                         "ELVIS_PROJECT_NAME": r[9] or "",
                         "IS_ACTIVE": bool(r[10]),
+                        "RAIL_STATION_GOALS": bool(r[11]),
                     }
                     for r in rows
                 }
@@ -8660,6 +8764,31 @@ else:
                     st.session_state[edit_time_input_key] = ""
                     st.rerun()
 
+            # Outside the form so flipping it checks the CR right away (forms only rerun on submit).
+            st.markdown("**Rail Station Goals**")
+            rail_station_goals = st.toggle(
+                "Enable Rail Station Goals (bus + rail in one project)",
+                value=bool(selected.get("RAIL_STATION_GOALS")),
+                key=f"edit_rail_station_goals_{selected_project_name}",
+                help=(
+                    "When ON, one Sync loads bus pages and rail pages into this same project "
+                    "(no separate '{project} RAIL' card). Requires CR sheets WkDAY-RAIL, "
+                    "WkDAY-RailTotal, WkEND-RAIL, and WkEND-RailTotal. Leave OFF for "
+                    "projects that use a separate RAIL sibling (e.g. Oahu)."
+                ),
+            )
+            if rail_station_goals:
+                _edit_cr_key = _normalize_required_xlsx(selected["CR_FILE_NAME"])
+                _render_rail_cr_check(
+                    _edit_cr_key,
+                    "Click **Save Configuration Changes**, then press **Sync** on the "
+                    "project to load the rail pages. 🚆",
+                )
+                if st.button("Re-check CR", key="edit_recheck_rail_cr"):
+                    _cached_rail_cr_status.clear()
+                    st.rerun()
+            st.markdown("---")
+
             with st.form("edit_project_configs_form"):
                 st.caption("All editable fields are required (trim spaces before save).")
                 st.text_input("Project Name", value=selected_project_name, disabled=True)
@@ -8825,6 +8954,7 @@ else:
                     conn = create_snowflake_connection()
                     cur = conn.cursor()
 
+                    ensure_project_configs_rail_station_goals_column(cur)
                     cur.execute(
                         f"""
                         UPDATE {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS
@@ -8836,7 +8966,8 @@ else:
                             DETAILS_FILE_NAME = %s,
                             CR_FILE_NAME = %s,
                             KINGELVIS_FILE_NAME = %s,
-                            ELVIS_PROJECT_NAME = %s
+                            ELVIS_PROJECT_NAME = %s,
+                            RAIL_STATION_GOALS = %s
                         WHERE UPPER(PROJECT_NAME) = UPPER(%s)
                         """,
                         (
@@ -8848,6 +8979,7 @@ else:
                             cr_file,
                             kingelvis_file,
                             elvis_project_name,
+                            bool(rail_station_goals),
                             selected_project_name,
                         ),
                     )
@@ -8876,10 +9008,14 @@ else:
                     route_map_df = _route_prefix_map_from_editor(route_prefix_edited)
                     _save_project_route_prefix_map(cur, selected_project_name, route_map_df)
                     notes.append("route code convert")
+                    notes.append(
+                        "rail station goals ON" if rail_station_goals else "rail station goals OFF"
+                    )
 
                     conn.commit()
                     refresh_projects()
                     clear_projects_cache()
+                    _cached_rail_cr_status.clear()
                     # Force reload of prefilled editors on next render
                     st.session_state.pop("edit_cfg_loaded_project", None)
                     st.success(
@@ -8997,6 +9133,17 @@ else:
                         ),
                         disabled=sync_blocked,
                         key="sync_button"
+                    )
+                    if cats_combined and rail_project_name:
+                        st.caption(
+                            "One Sync updates bus pages and rail pages for this project."
+                        )
+                if rail_goals_warning:
+                    st.warning(rail_goals_warning)
+                elif rail_goals_ready:
+                    st.success(
+                        "🚆 Rail goals found in the CR. You're ready! "
+                        "Click **Sync** to load the bus and rail pages."
                     )
                 if other_sync_busy:
                     if st.button("Check sync status again", key="sync_status_refresh"):
