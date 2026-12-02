@@ -722,18 +722,15 @@ def _save_project_time_period_config(cur, project_name: str, schema_name: str, t
         .agg({"TIME_ON_CODE": lambda x: list(x)})
         .reset_index()
     )
+    # executemany sends each table's rows as one multi-row INSERT (one round trip).
+    period_rows = []
     for _, row in periods_by_code.iterrows():
         period_code = int(row["TIME_PERIOD_CODE"])
         period_name = str(row["TIME_PERIOD_NAME"]).strip()
         codes_list = row["TIME_ON_CODE"]
         period_config = get_period_field_names(period_name)
         codes_str = ",".join(str(c).strip() for c in codes_list if str(c).strip())
-        cur.execute(
-            f"""
-            INSERT INTO {APP_CONFIG_SCHEMA}.PROJECT_TIME_PERIODS
-            (PROJECT_NAME, PERIOD_ORDER, CR_NAME, DB_NAME, DIFF_NAME, CR_COL, CODES)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            """,
+        period_rows.append(
             (
                 project_name,
                 period_code,
@@ -742,21 +739,33 @@ def _save_project_time_period_config(cur, project_name: str, schema_name: str, t
                 period_config["diff_name"],
                 str(period_code),
                 codes_str,
-            ),
+            )
+        )
+    if period_rows:
+        cur.executemany(
+            f"""
+            INSERT INTO {APP_CONFIG_SCHEMA}.PROJECT_TIME_PERIODS
+            (PROJECT_NAME, PERIOD_ORDER, CR_NAME, DB_NAME, DIFF_NAME, CR_COL, CODES)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            period_rows,
         )
 
+    mapping_rows = []
     for _, row in tod_df.iterrows():
         code = str(row["TIME_ON_CODE"]).strip()
         label = str(row["TIME_ON_LABEL"]).strip()
         if code:
-            cur.execute(
-                f"""
-                INSERT INTO {APP_CONFIG_SCHEMA}.PROJECT_TIME_MAPPING
-                (PROJECT_NAME, CODE, DISPLAY_LABEL)
-                VALUES (%s, %s, %s)
-                """,
-                (project_name, code, label),
-            )
+            mapping_rows.append((project_name, code, label))
+    if mapping_rows:
+        cur.executemany(
+            f"""
+            INSERT INTO {APP_CONFIG_SCHEMA}.PROJECT_TIME_MAPPING
+            (PROJECT_NAME, CODE, DISPLAY_LABEL)
+            VALUES (%s, %s, %s)
+            """,
+            mapping_rows,
+        )
 
     # Keep project schema TOD tables in sync when schema is usable.
     schema = (schema_name or "").strip()
@@ -781,19 +790,23 @@ def _save_project_time_period_config(cur, project_name: str, schema_name: str, t
                 )
                 """
             )
-            for _, row in tod_df.iterrows():
-                cur.execute(
+            tod_rows = [
+                (
+                    str(row["TIME_ON_CODE"]).strip(),
+                    str(row["TIME_ON_LABEL"]).strip(),
+                    int(row["TIME_PERIOD_CODE"]),
+                    str(row["TIME_PERIOD_NAME"]).strip(),
+                )
+                for _, row in tod_df.iterrows()
+            ]
+            if tod_rows:
+                cur.executemany(
                     """
                     INSERT INTO TOD
                     ("TIME_ON_CODE", "TIME_ON_LABEL", "TIME_PERIOD_CODE", "TIME_PERIOD_NAME")
                     VALUES (%s, %s, %s, %s)
                     """,
-                    (
-                        str(row["TIME_ON_CODE"]).strip(),
-                        str(row["TIME_ON_LABEL"]).strip(),
-                        int(row["TIME_PERIOD_CODE"]),
-                        str(row["TIME_PERIOD_NAME"]).strip(),
-                    ),
+                    tod_rows,
                 )
 
             period_groups_df = (
@@ -810,10 +823,14 @@ def _save_project_time_period_config(cur, project_name: str, schema_name: str, t
                 )
                 """
             )
-            for _, row in period_groups_df.iterrows():
-                cur.execute(
+            group_rows = [
+                (int(row["TIME_PERIOD_CODE"]), str(row["TIME_PERIOD_NAME"]).strip())
+                for _, row in period_groups_df.iterrows()
+            ]
+            if group_rows:
+                cur.executemany(
                     'INSERT INTO PERIOD_GROUPS ("PERIOD_CODE", "PERIOD_NAME") VALUES (%s, %s)',
-                    (int(row["TIME_PERIOD_CODE"]), str(row["TIME_PERIOD_NAME"]).strip()),
+                    group_rows,
                 )
 
             cur.execute("DROP TABLE IF EXISTS PROJECT_PERIOD_MAPPING")
@@ -828,20 +845,24 @@ def _save_project_time_period_config(cur, project_name: str, schema_name: str, t
                 )
                 """
             )
-            for _, row in tod_df.iterrows():
-                cur.execute(
+            ppm_rows = [
+                (
+                    project_name,
+                    str(row["TIME_ON_CODE"]).strip(),
+                    str(row["TIME_ON_LABEL"]).strip(),
+                    int(row["TIME_PERIOD_CODE"]),
+                    str(row["TIME_PERIOD_NAME"]).strip(),
+                )
+                for _, row in tod_df.iterrows()
+            ]
+            if ppm_rows:
+                cur.executemany(
                     """
                     INSERT INTO PROJECT_PERIOD_MAPPING
                     ("PROJECT_NAME", "TIME_ON_CODE", "TIME_ON_LABEL", "PERIOD_CODE", "PERIOD_NAME")
                     VALUES (%s, %s, %s, %s, %s)
                     """,
-                    (
-                        project_name,
-                        str(row["TIME_ON_CODE"]).strip(),
-                        str(row["TIME_ON_LABEL"]).strip(),
-                        int(row["TIME_PERIOD_CODE"]),
-                        str(row["TIME_PERIOD_NAME"]).strip(),
-                    ),
+                    ppm_rows,
                 )
 
 
@@ -860,14 +881,18 @@ def _save_project_day_assignments(cur, project_name: str, day_assignment: dict):
         f"DELETE FROM {APP_CONFIG_SCHEMA}.PROJECT_DAY_ASSIGNMENTS WHERE PROJECT_NAME = %s",
         (project_name,),
     )
-    for day_name, day_type in day_assignment.items():
-        cur.execute(
+    day_rows = [
+        (project_name, str(day_name).strip(), str(day_type).strip())
+        for day_name, day_type in day_assignment.items()
+    ]
+    if day_rows:
+        cur.executemany(
             f"""
             INSERT INTO {APP_CONFIG_SCHEMA}.PROJECT_DAY_ASSIGNMENTS
             (PROJECT_NAME, DAY_NAME, DAY_TYPE)
             VALUES (%s, %s, %s)
             """,
-            (project_name, str(day_name).strip(), str(day_type).strip()),
+            day_rows,
         )
 
 
@@ -943,14 +968,15 @@ def _save_project_route_prefix_map(cur, project_name: str, mapping_df: pd.DataFr
     pairs = normalize_prefix_pairs(
         (row[from_col], row[to_col]) for _, row in mapping_df.iterrows()
     )
-    for order, (frm, to) in enumerate(pairs):
-        cur.execute(
+    route_rows = [(project_name, frm, to, order) for order, (frm, to) in enumerate(pairs)]
+    if route_rows:
+        cur.executemany(
             f"""
             INSERT INTO {APP_CONFIG_SCHEMA}.PROJECT_ROUTE_PREFIX_MAP
             (PROJECT_NAME, FROM_PREFIX, TO_PREFIX, SORT_ORDER)
             VALUES (%s, %s, %s, %s)
             """,
-            (project_name, frm, to, order),
+            route_rows,
         )
 
 
@@ -1030,6 +1056,23 @@ def _route_prefix_map_from_editor(edited_df: pd.DataFrame | None) -> pd.DataFram
     out = out.replace({"nan": "", "None": "", "<na>": ""})
     out = out[(out["SURVEY_CODE"] != "") & (out["REPLACE_CODE"] != "")]
     return out.reset_index(drop=True)
+
+
+def _route_prefix_pairs(mapping_df: pd.DataFrame | None) -> list:
+    """Comparable form of a SURVEY_CODE / REPLACE_CODE map (same rules the save uses)."""
+    from route_prefix_remap import normalize_prefix_pairs
+
+    if mapping_df is None or mapping_df.empty:
+        return []
+    return normalize_prefix_pairs(
+        (row.get("SURVEY_CODE"), row.get("REPLACE_CODE")) for _, row in mapping_df.iterrows()
+    )
+
+
+def _normalize_config_text(text) -> str:
+    """Compare pasted config text ignoring line endings and trailing spaces."""
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(line.rstrip() for line in lines).strip()
 
 
 with open("path/to/key.p8", "rb") as key:
@@ -1340,6 +1383,88 @@ else:
                 finally:
                     cur.close()
             return conn
+
+        _PAGE_CONN_KEY = "_sf_page_conn"
+        _PAGE_CONN_MAX_IDLE_SECONDS = 20 * 60
+
+        def _page_query_schema(schema_override=None):
+            """Same schema choice as create_snowflake_connection (override / agency / selected)."""
+            if schema_override:
+                return schema_override
+            _agency = st.session_state.get("selected_agency", None)
+            _project = st.session_state.get("selected_project", "")
+            if _project == "LACMTA_FEEDER" and _agency and _agency != "All":
+                return f"LACMTA_FEEDER_{_agency}"
+            return selected_schema
+
+        def _use_schema_strict(conn, schema_name):
+            """USE SCHEMA with the same quoted/unquoted fallbacks; True only if one worked."""
+            cur = conn.cursor()
+            try:
+                for candidate in (schema_name, str(schema_name).upper()):
+                    for stmt in (f'USE SCHEMA "{candidate}"', f"USE SCHEMA {candidate}"):
+                        try:
+                            cur.execute(stmt)
+                            return True
+                        except Exception:
+                            continue
+                return False
+            finally:
+                cur.close()
+
+        def _drop_page_connection():
+            holder = st.session_state.pop(_PAGE_CONN_KEY, None)
+            if holder and holder.get("conn") is not None:
+                try:
+                    holder["conn"].close()
+                except Exception:
+                    pass
+
+        def _page_connection(schema_override=None):
+            """
+            Connection for dashboard page reads, reused across clicks in this browser session.
+
+            Opening a Snowflake connection takes ~2s; dashboard pages used to open one per
+            click (plus more for checks). Every read still runs USE SCHEMA first, so the
+            schema is always set explicitly. If that fails (expired session, missing schema)
+            we fall back to the old behaviour: a brand-new private connection.
+
+            Returns (conn, owned). owned=True means the caller must close it.
+            """
+            schema_name = _page_query_schema(schema_override)
+            if not schema_name:
+                # No schema: keep the old behaviour exactly (never reuse another schema).
+                return create_snowflake_connection(schema_override=schema_override), True
+            holder = st.session_state.get(_PAGE_CONN_KEY)
+            conn = holder.get("conn") if isinstance(holder, dict) else None
+            stale = (
+                conn is None
+                or conn.is_closed()
+                or time.time() - holder.get("used", 0) > _PAGE_CONN_MAX_IDLE_SECONDS
+            )
+            if stale:
+                _drop_page_connection()
+                try:
+                    conn = snowflake.connector.connect(
+                        user=os.getenv('SNOWFLAKE_USER'),
+                        private_key=private_key_bytes,
+                        account=os.getenv('SNOWFLAKE_ACCOUNT'),
+                        warehouse=os.getenv('SNOWFLAKE_WAREHOUSE'),
+                        database=os.getenv('SNOWFLAKE_DATABASE'),
+                        authenticator="SNOWFLAKE_JWT",
+                        role=os.getenv('SNOWFLAKE_ROLE'),
+                        network_timeout=120,
+                    )
+                except Exception as e:
+                    print(f"Shared page connection failed, using a private one: {e}")
+                    return create_snowflake_connection(schema_override=schema_override), True
+                st.session_state[_PAGE_CONN_KEY] = {"conn": conn, "used": time.time()}
+            if not _use_schema_strict(conn, schema_name):
+                # Never read with the previous schema still active.
+                _drop_page_connection()
+                return create_snowflake_connection(schema_override=schema_override), True
+            st.session_state[_PAGE_CONN_KEY]["used"] = time.time()
+            return conn, False
 
         def table_exists(schema_name, table_name):
             """
@@ -1828,14 +1953,71 @@ else:
 
         pinned_column='ROUTE_SURVEYEDCode'
 
+        def _query_last_completed(cur):
+            """
+            Newest completed-survey time in the current schema's raw tables.
+
+            Same rule the header used on the full raw DataFrames: per table, use
+            LocalTime if present, else DATE_SUBMITTED (column names matched
+            case-insensitively). Returns a datetime or None.
+            """
+            try:
+                cur.execute(
+                    """
+                    SELECT TABLE_NAME, COLUMN_NAME
+                    FROM INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = CURRENT_SCHEMA()
+                      AND UPPER(TABLE_NAME) IN ('WKDAY_RAW', 'WKEND_RAW')
+                      AND LOWER(COLUMN_NAME) IN ('localtime', 'date_submitted')
+                    """
+                )
+                by_table = {}
+                for tbl, col in cur.fetchall() or []:
+                    by_table.setdefault(tbl, {})[str(col).lower()] = col
+                parts = []
+                for tbl, cols in by_table.items():
+                    col = cols.get("localtime") or cols.get("date_submitted")
+                    if not col:
+                        continue
+                    tbl_q = '"' + str(tbl).replace('"', '""') + '"'
+                    col_q = '"' + str(col).replace('"', '""') + '"'
+                    parts.append(
+                        f"SELECT MAX(TRY_TO_TIMESTAMP(TO_VARCHAR({col_q}))) AS TS FROM {tbl_q}"
+                    )
+                if not parts:
+                    return None
+                cur.execute(f"SELECT MAX(TS) FROM ({' UNION ALL '.join(parts)})")
+                row = cur.fetchone()
+                return row[0] if row and row[0] is not None else None
+            except Exception as e:
+                print(f"Last completed date not available: {e}")
+                return None
+
+        def _frame_loaded(frames, df_name):
+            """True when that table was read (it exists), even if it has no rows.
+            A failed/missing table comes back as pd.DataFrame() with no columns."""
+            df = (frames or {}).get(df_name)
+            return isinstance(df, pd.DataFrame) and len(df.columns) > 0
+
         # @st.cache(allow_output_mutation=True)  # Use st.cache in Streamlit 1.6.0
-        def fetch_dataframes_from_snowflake(cache_key, schema_override=None, only_tables=None, table_prefix=None):
+        def fetch_dataframes_from_snowflake(
+            cache_key,
+            schema_override=None,
+            only_tables=None,
+            table_prefix=None,
+            include_raw=False,
+            with_last_completed=False,
+        ):
             """
             Fetches data from Snowflake tables and returns them as a dictionary of DataFrames.
             If a table is missing or an error occurs, it returns an empty DataFrame.
 
             schema_override reads that schema instead of the project currently selected.
             only_tables limits the fetch to those Snowflake table names.
+            include_raw: wkday_raw / wkend_raw are skipped unless True. They are the
+                biggest tables and pages only need them for the raw-data download.
+            with_last_completed: also store the newest completed-survey timestamp under
+                "_last_completed" (one MAX query instead of loading the raw tables).
 
             Returns:
                 dict: A dictionary where keys are DataFrame names and values are DataFrames.
@@ -1843,7 +2025,7 @@ else:
             # Snowflake connection details
             schema_in_use = schema_override or st.session_state.get("schema", None)
             print("Connecting Snowflake using this schema", schema_in_use)
-            conn = create_snowflake_connection(schema_override=schema_override)
+            conn, conn_owned = _page_connection(schema_override=schema_override)
             cur = conn.cursor()
 
             # Table-to-DataFrame mapping
@@ -1885,6 +2067,9 @@ else:
                     for table_name, df_name in table_to_df_mapping.items()
                     if table_name.lower() in wanted
                 }
+            if not include_raw:
+                table_to_df_mapping.pop('wkday_raw', None)
+                table_to_df_mapping.pop('wkend_raw', None)
 
             # Initialize an empty dictionary to hold DataFrames
             dataframes = {}
@@ -1915,10 +2100,14 @@ else:
                         print(f"Error fetching data from {table_name}: {e}")
                         dataframes[df_name] = pd.DataFrame()  # Return an empty DataFrame instead of None
 
+                if with_last_completed:
+                    dataframes["_last_completed"] = _query_last_completed(cur)
+
             finally:
-                # Close cursor and connection
+                # Close the cursor; the shared page connection stays open for the next click.
                 cur.close()
-                conn.close()
+                if conn_owned:
+                    conn.close()
 
             return dataframes
 
@@ -1941,7 +2130,50 @@ else:
         # Fetch dataframes from Snowflake
         if "cache_key" not in st.session_state:
             st.session_state["cache_key"] = 0
-        dataframes = fetch_dataframes_from_snowflake(st.session_state["cache_key"] )
+        # Load only the tables the requested page reads (each table is a separate query).
+        # Built from what each page function references. A page not listed here loads
+        # every table, exactly like before.
+        # Every dashboard page: header counts (wkday/wkend comparison), last refresh
+        # (last_survey_date) and the "has data" check + Home CR export (wkday_dir).
+        _BASE_PAGE_TABLES = (
+            "wkday_comparison", "wkend_comparison", "wkday_dir_comparison", "last_survey_date",
+        )
+        _PAGE_EXTRA_TABLES = {
+            "main": ("wkday_time_data",),
+            "weekday": ("wkday_time_data",),
+            "weekend": ("wkend_dir_comparison", "wkend_time_data"),
+            "timedetails": ("TOD",),
+            "dailytotals": ("by_interv_totals", "by_route_totals", "survey_detail_totals"),
+            "low_response_questions_tab": ("low_response_questions",),
+            "refusal": (
+                "refusal_analysis_report", "refusal_race_report",
+                "refusal_blanks_totals", "refusal_blanks_daily",
+            ),
+            "surveyreport": (
+                "surveyor_report_trends", "route_report_trends",
+                "surveyor_report_date_trends", "route_report_date_trends",
+            ),
+            "route_comparison": ("route_comparison",),
+            "reverse_routes": ("reverse_routes", "reverse_routes_difference", "route_comparison"),
+            "demographic": ("demographic_review",),
+            "weekday_station": ("wkday_stationwise_comparison",),
+            "weekend_station": ("wkend_stationwise_comparison",),
+            # Rail pages read rail_frames; these pages read no dashboard tables.
+            "rail_weekday": (), "rail_weekend": (),
+            "rail_weekday_station": (), "rail_weekend_station": (),
+            "location_maps": (), "cs_demographic": (),
+            "accounts_management": (), "projects_configuration": (), "create_accounts": (),
+            "password_update": (), "file_management": (), "view_s3_files": (),
+            "demographic_setup": (), "cs_demographic_setup": (), "survey_tracker_setup": (),
+            "edit_project_configs": (), "sync_history": (),
+        }
+        _page_extra = _PAGE_EXTRA_TABLES.get(current_page)
+        _page_tables = None if _page_extra is None else _BASE_PAGE_TABLES + tuple(_page_extra)
+        dataframes = fetch_dataframes_from_snowflake(
+            st.session_state["cache_key"],
+            only_tables=_page_tables,
+            with_last_completed=True,
+        )
 
         # Rail pages:
         # - Oahu-style: sibling "{bus} RAIL" schema, separate Sync Rail
@@ -1981,10 +2213,9 @@ else:
                     "wkend_stationwise_comparison",
                 )
             elif current_page not in RAIL_PAGE_KEYS:
-                _rail_tables = ("wkday_comparison", "wkend_comparison")
-            _rail_read_schema = selected_schema if cats_combined else rail_schema_name
+                # wkday_dir_comparison is read only to know whether rail data exists.
+                _rail_tables = ("wkday_comparison", "wkend_comparison", "wkday_dir_comparison")
             _rail_prefix = CATS_RAIL_TABLE_PREFIX if cats_combined else None
-            _rail_exists_table = "RAIL_WKDAY_DIR_COMPARISON" if cats_combined else "WKDAY_DIR_COMPARISON"
             try:
                 rail_frames = fetch_dataframes_from_snowflake(
                     st.session_state["cache_key"],
@@ -1992,7 +2223,9 @@ else:
                     only_tables=_rail_tables,
                     table_prefix=_rail_prefix,
                 )
-                rail_has_data = table_exists(_rail_read_schema, _rail_exists_table)
+                # Same check as before (wkday_dir_comparison / rail_wkday_dir_comparison
+                # exists), read from this fetch instead of a second connection.
+                rail_has_data = _frame_loaded(rail_frames, "wkday_dir_df")
                 rail_weekday_records = _survey_total(rail_frames.get("wkday_df"))
                 rail_weekend_records = _survey_total(rail_frames.get("wkend_df"))
             except Exception as rail_load_error:
@@ -2023,7 +2256,8 @@ else:
                         "Confirm the CR has rail sheets, then run Sync."
                     )
 
-        has_project_data = table_exists(selected_schema, "WKDAY_DIR_COMPARISON")
+        # WKDAY_DIR_COMPARISON exists? Read from the fetch above (no extra connection).
+        has_project_data = _frame_loaded(dataframes, "wkday_dir_df")
         print(f"Dataframes fetched. Any data present? {has_project_data}")
 
         # Access DataFrames from the fetched dataframes dictionary
@@ -2826,7 +3060,7 @@ else:
                     "🕒  Time Of Day Details",
                     "🗺️  Location Maps",
                     "👥  Demographic Review",
-                    "🚫  Refusal Analysis"
+                    # Refusal Analysis is staff-only (removed from Client View per Jason).
                 ]
             else:
                 menu_items = [
@@ -3160,29 +3394,10 @@ else:
                 # === DATE SETUP ===
                 current_date = datetime.datetime.now()
 
-                # Get most recent "Completed" date (each raw table may use LocalTime or DATE_SUBMITTED; schemas can differ)
-                def _completion_series(df):
-                    if df is None or df.empty or len(df.columns) == 0:
-                        return None
-                    lower = {str(c).lower(): c for c in df.columns}
-                    for name in ("localtime", "date_submitted"):
-                        col = lower.get(name)
-                        if col is not None:
-                            return df[col]
-                    return None
-
-                _parts = []
-                for _raw in (wkday_raw_df, wkend_raw_df):
-                    _s = _completion_series(_raw)
-                    if _s is not None:
-                        _parts.append(_s)
-                if _parts:
-                    _combined = pd.concat(_parts, ignore_index=True)
-                    _parsed = pd.to_datetime(_combined, errors="coerce")
-                    most_recent_completed_date = _parsed.max()
-                    if pd.isna(most_recent_completed_date):
-                        most_recent_completed_date = None
-                else:
+                # Most recent "Completed" date: one MAX query on the raw tables
+                # (LocalTime, else DATE_SUBMITTED) instead of downloading them on every click.
+                most_recent_completed_date = dataframes.get("_last_completed")
+                if most_recent_completed_date is not None and pd.isna(most_recent_completed_date):
                     most_recent_completed_date = None
 
                 if has_project_data:
@@ -8711,6 +8926,18 @@ else:
 
             # Prefill Time Config / Day Type when project changes (outside form for Load/Clear buttons).
             edit_time_input_key = f"edit_time_period_input_{selected_project_name}"
+            _saved_state = st.session_state.pop("edit_cfg_saved_state", None)
+            if _saved_state and _saved_state.get("project") == selected_project_name:
+                # Just saved: what's in the widgets now matches the DB, so reuse it as the
+                # baseline instead of opening 3 new Snowflake connections to reload it.
+                st.session_state["edit_time_baseline_text"] = _saved_state["time_text"]
+                st.session_state["edit_day_assignments"] = _saved_state["day_assignments"]
+                st.session_state["edit_route_prefix_map"] = _saved_state["route_map"]
+                st.session_state.pop(f"edit_route_prefix_editor_{selected_project_name}", None)
+                st.session_state["edit_cfg_loaded_project"] = selected_project_name
+            _flash = st.session_state.pop("edit_cfg_flash", None)
+            if _flash:
+                st.success(_flash)
             if st.session_state.get("edit_cfg_loaded_project") != selected_project_name:
                 loaded_time_df = _load_project_time_config_table(selected_project_name)
                 st.session_state["edit_time_period_config_table"] = loaded_time_df
@@ -8719,6 +8946,8 @@ else:
                     if loaded_time_df is not None and not loaded_time_df.empty
                     else ""
                 )
+                # Baseline = what is in the DB; Save skips sections that still match it.
+                st.session_state["edit_time_baseline_text"] = st.session_state[edit_time_input_key]
                 st.session_state["edit_day_assignments"] = _load_project_day_assignments(
                     selected_project_name
                 )
@@ -8751,6 +8980,7 @@ else:
                         if loaded_time_df is not None and not loaded_time_df.empty
                         else ""
                     )
+                    st.session_state["edit_time_baseline_text"] = st.session_state[edit_time_input_key]
                     st.session_state["edit_day_assignments"] = _load_project_day_assignments(
                         selected_project_name
                     )
@@ -8992,8 +9222,15 @@ else:
                         )
                         return
 
+                    # Only rewrite sections that differ from what was loaded from the DB.
+                    # Each rewrite is many rows, so skipping unchanged ones keeps Save fast.
                     notes = []
-                    if time_period_df is not None and not time_period_df.empty:
+                    time_baseline = st.session_state.get("edit_time_baseline_text")
+                    time_changed = time_baseline is None or (
+                        _normalize_config_text(time_period_table_input)
+                        != _normalize_config_text(time_baseline)
+                    )
+                    if time_changed and time_period_df is not None and not time_period_df.empty:
                         _save_project_time_period_config(
                             cur,
                             selected_project_name,
@@ -9002,12 +9239,29 @@ else:
                         )
                         notes.append("time config")
 
-                    _save_project_day_assignments(cur, selected_project_name, day_assignment)
-                    notes.append("day type assignment")
+                    day_changed = day_assignment != (st.session_state.get("edit_day_assignments") or {})
+                    if not day_changed:
+                        # Loader falls back to defaults when the DB has no rows; write those once.
+                        try:
+                            cur.execute(
+                                f"SELECT COUNT(*) FROM {APP_CONFIG_SCHEMA}.PROJECT_DAY_ASSIGNMENTS "
+                                "WHERE PROJECT_NAME = %s",
+                                (selected_project_name,),
+                            )
+                            day_changed = (cur.fetchone() or [0])[0] < len(day_assignment)
+                        except Exception:
+                            day_changed = True
+                    if day_changed:
+                        _save_project_day_assignments(cur, selected_project_name, day_assignment)
+                        notes.append("day type assignment")
 
                     route_map_df = _route_prefix_map_from_editor(route_prefix_edited)
-                    _save_project_route_prefix_map(cur, selected_project_name, route_map_df)
-                    notes.append("route code convert")
+                    route_changed = _route_prefix_pairs(route_map_df) != _route_prefix_pairs(
+                        st.session_state.get("edit_route_prefix_map")
+                    )
+                    if route_changed:
+                        _save_project_route_prefix_map(cur, selected_project_name, route_map_df)
+                        notes.append("route code convert")
                     notes.append(
                         "rail station goals ON" if rail_station_goals else "rail station goals OFF"
                     )
@@ -9015,16 +9269,20 @@ else:
                     conn.commit()
                     refresh_projects()
                     clear_projects_cache()
-                    _cached_rail_cr_status.clear()
-                    # Force reload of prefilled editors on next render
-                    st.session_state.pop("edit_cfg_loaded_project", None)
-                    st.success(
-                        f"✅ Project config updated for '{selected_project_name}'"
-                        + (f" ({', '.join(notes)})." if notes else ".")
-                    )
-                    st.info(
-                        "Re-sync the project so dashboard tables rebuild with the updated "
-                        "time periods / route converts. Review Cycle picks up route converts on the next pipeline run."
+                    # Keep the cached CR check unless the CR file itself changed.
+                    if cr_file != _normalize_required_xlsx(selected["CR_FILE_NAME"]):
+                        _cached_rail_cr_status.clear()
+                    # Saved values become the new baseline (no DB reload needed on rerun).
+                    st.session_state["edit_cfg_saved_state"] = {
+                        "project": selected_project_name,
+                        "time_text": time_period_table_input,
+                        "day_assignments": dict(day_assignment),
+                        "route_map": route_map_df,
+                    }
+                    st.session_state["edit_cfg_flash"] = (
+                        f"✅ Project config updated for '{selected_project_name}' "
+                        f"({', '.join(notes)}). Re-sync the project so dashboard tables rebuild "
+                        "with any time period / route convert changes."
                     )
                     st.rerun()
                 except Exception as e:
@@ -9507,23 +9765,30 @@ else:
                     key=f"download_{export_stem}",
                 )
             if not client_view_active and current_page not in RAIL_PAGE_KEYS:
+                # Raw data is loaded only when asked for (it used to be downloaded and
+                # turned into a CSV on every click, costing time and server RAM).
                 if current_page == "weekend":
-                    csv_weekend_raw, week_end_raw_file_name = create_csv(wkend_raw_df, "wkend_raw_data.csv")
-                    st.download_button(
-                        "Download Weekend Raw Data",
-                        data=csv_weekend_raw,
-                        file_name=week_end_raw_file_name,
-                        mime="text/csv",
-                        key="download_weekend"
-                    )
+                    _raw_table, _raw_label, _raw_key = "wkend_raw", "Weekend", "weekend"
                 else:
-                    csv_weekday_raw, week_day_raw_file_name = create_csv(wkday_raw_df, "wkday_raw_data.csv")
+                    _raw_table, _raw_label, _raw_key = "wkday_raw", "Weekday", "weekday"
+                if st.button(f"Prepare {_raw_label} Raw Data", key=f"prepare_raw_{_raw_key}"):
+                    with st.spinner(f"Loading {_raw_label.lower()} raw data..."):
+                        _raw_frames = fetch_dataframes_from_snowflake(
+                            st.session_state["cache_key"],
+                            only_tables=(_raw_table,),
+                            include_raw=True,
+                        )
+                        _raw_csv, _raw_file_name = create_csv(
+                            _raw_frames.get(f"{_raw_table}_df", pd.DataFrame()),
+                            f"{_raw_table}_data.csv",
+                        )
                     st.download_button(
-                        "Download Weekday Raw Data",
-                        data=csv_weekday_raw,
-                        file_name=week_day_raw_file_name,
+                        f"Download {_raw_label} Raw Data",
+                        data=_raw_csv,
+                        file_name=_raw_file_name,
                         mime="text/csv",
-                        key="download_weekday"
+                        key=f"download_{_raw_key}",
+                        on_click="ignore",  # keep the button after the click
                     )
 
         st.markdown('</div>', unsafe_allow_html=True)
@@ -9622,6 +9887,11 @@ else:
             daily_totals_page()
         elif current_page == "low_response_questions_tab":
             low_response_questions_page()
+        elif current_page == "refusal" and client_view_active:
+            # Staff-only page: a client opening ?page=refusal directly goes back Home.
+            st.query_params["page"] = "main"
+            st.session_state.selected_page = "🏠︎   Home"
+            st.rerun()
         elif current_page == "refusal":  # ADD THIS NEW PAGE FOR REFUSAL ANALYSIS
             show_refusal_analysis(
                 refusal_analysis_df,

@@ -221,8 +221,18 @@ def get_frontend_projects():
     return filter_frontend_projects(get_projects())
 
 
+_client_access_table_ready = False
+
+
 def ensure_client_project_access_table():
-    """Create additive access-mapping table used for project-scoped client auth."""
+    """Create additive access-mapping table used for project-scoped client auth.
+
+    Runs once per server process: the table only needs creating once, and this used
+    to open an extra Snowflake connection on every client page click.
+    """
+    global _client_access_table_ready
+    if _client_access_table_ready:
+        return
     conn = user_connect_to_snowflake()
     cur = conn.cursor()
     try:
@@ -238,6 +248,7 @@ def ensure_client_project_access_table():
             )
             """
         )
+        _client_access_table_ready = True
     finally:
         cur.close()
         conn.close()
@@ -1374,6 +1385,12 @@ def login(client_mode: bool = False):
 
                     if user_role == "CLIENT":
                         allowed_projects = get_client_allowed_projects(user["email"])
+                        # Reuse this list on the next page load instead of querying again.
+                        st.session_state["_client_allowed_projects"] = {
+                            "email": str(user["email"] or "").lower(),
+                            "at": time.time(),
+                            "projects": list(allowed_projects),
+                        }
                         valid_allowed = [p for p in allowed_projects if p in schema_value]
                         if not allowed_projects:
                             st.error(
@@ -1466,6 +1483,13 @@ def logout():
     redirect_page = st.session_state.get("login_redirect_page", "login")
     # Scrub detached RCD overlays before the login page paints.
     _cleanup_detached_dashboard_overlays()
+    # Close the dashboard's reused Snowflake connection (see _page_connection in tucson_CR.py).
+    _page_conn = (st.session_state.get("_sf_page_conn") or {}).get("conn")
+    if _page_conn is not None:
+        try:
+            _page_conn.close()
+        except Exception:
+            pass
     st.session_state.clear()
     st.success("Logged out successfully!")
     st.query_params["page"] = redirect_page
@@ -2154,6 +2178,30 @@ def _portal_select_styles() -> None:
     )
 
 
+_CLIENT_ACCESS_RECHECK_SECONDS = 300
+
+
+def _session_client_allowed_projects(email: str) -> list:
+    """
+    Client's assigned projects, re-read from Snowflake at most every 5 minutes per session.
+
+    This list is a few project names kept in the user's own session (cleared on logout),
+    not a shared data cache. Removed access still takes effect within 5 minutes.
+    """
+    key = "_client_allowed_projects"
+    now = time.time()
+    saved = st.session_state.get(key)
+    if (
+        isinstance(saved, dict)
+        and saved.get("email") == (email or "").lower()
+        and now - saved.get("at", 0) < _CLIENT_ACCESS_RECHECK_SECONDS
+    ):
+        return list(saved.get("projects") or [])
+    projects = get_client_allowed_projects(email)
+    st.session_state[key] = {"email": (email or "").lower(), "at": now, "projects": list(projects)}
+    return projects
+
+
 def enforce_client_project_session():
     """
     Block CLIENT users from hidden or unassigned projects (e.g. stale browser session).
@@ -2169,7 +2217,7 @@ def enforce_client_project_session():
 
     email = user.get("email", "")
     visible = get_frontend_projects()
-    allowed = [p for p in get_client_allowed_projects(email) if p in visible]
+    allowed = [p for p in _session_client_allowed_projects(email) if p in visible]
     session_ok = selected in allowed
 
     if session_ok:
