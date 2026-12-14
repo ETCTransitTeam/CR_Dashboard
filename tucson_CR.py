@@ -25,6 +25,10 @@ from automated_refresh_flow_new import (
     rail_cr_sheet_status,
     REQUIRED_RAIL_CR_SHEETS,
     CATS_RAIL_TABLE_PREFIX,
+    ensure_project_configs_sat_sun_goals_column,
+    sat_sun_goals_enabled,
+    weekend_day_split_status,
+    SAT_SUN_TABLE_PREFIXES,
 )
 from automated_sync_flow_utils import (
     check_all_characters_present,
@@ -469,6 +473,54 @@ def _render_rail_cr_check(cr_key, ready_hint):
         f"({', '.join(REQUIRED_RAIL_CR_SHEETS)}). {ready_hint}"
     )
     return True
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_sat_sun_status(bucket, cr_key):
+    """Cached S3 check for the CR DAY column (SAT / SUN) on WkEND-Overall."""
+    return weekend_day_split_status(bucket, cr_key)
+
+
+def _render_sat_sun_cr_check(cr_key, ready_hint):
+    """Show the Saturday / Sunday CR check result. Never syncs. True when ready."""
+    with st.spinner("Checking the CR on S3 for Saturday / Sunday goals..."):
+        status = _cached_sat_sun_status(os.getenv("bucket_name"), cr_key)
+    if not status["file_found"]:
+        st.error(
+            f"Could not open the CR file `{cr_key or '(none)'}` on S3. "
+            "Check the CR file name or upload it in File Management."
+        )
+        return False
+    if not status["has_day_column"]:
+        st.error(
+            f"`{cr_key}` has no **DAY** column on the **WkEND-Overall** sheet. "
+            "Add a DAY column with SAT / SUN on each weekend row, upload the CR, "
+            "then click **Re-check CR**."
+        )
+        return False
+    if not status["sat_rows"] and not status["sun_rows"]:
+        st.error(f"`{cr_key}` has a DAY column, but no rows are marked SAT or SUN.")
+        return False
+    st.success(
+        f"🎉 All set! `{cr_key}` has Saturday goals on {status['sat_rows']} row(s) and "
+        f"Sunday goals on {status['sun_rows']} row(s). {ready_hint}"
+    )
+    return True
+
+
+def _default_to_current_project(widget_key, options):
+    """
+    Make a project dropdown open on the project the user is working in.
+
+    Pre-selects the dashboard's current project the first time the page is shown, and
+    again whenever the user switches project in the sidebar. A different project picked
+    on the page itself is kept until then. Call before creating the selectbox (key=widget_key).
+    """
+    current = st.session_state.get("selected_project")
+    marker = f"_{widget_key}_follows"
+    if current in list(options or []) and st.session_state.get(marker) != current:
+        st.session_state[widget_key] = current
+        st.session_state[marker] = current
 
 
 def _display_xlsx_name_only(value: str) -> str:
@@ -1172,6 +1224,12 @@ RAIL_PAGE_KEYS = (
     "rail_weekday_station",
     "rail_weekend_station",
 )
+# Separate Saturday / Sunday goals (Edit Project Configs setting; e.g. TULSA).
+SAT_SUN_MENU_ITEMS = (
+    "☀︎   SATURDAY-OVERALL",
+    "☀︎   SUNDAY-OVERALL",
+)
+SAT_SUN_PAGE_KEYS = {"saturday": "SAT", "sunday": "SUN"}
 
 
 def _current_page_from_query():
@@ -2158,6 +2216,8 @@ else:
             "demographic": ("demographic_review",),
             "weekday_station": ("wkday_stationwise_comparison",),
             "weekend_station": ("wkend_stationwise_comparison",),
+            # Saturday / Sunday pages read their own sat_ / sun_ tables (loaded below).
+            "saturday": (), "sunday": (),
             # Rail pages read rail_frames; these pages read no dashboard tables.
             "rail_weekday": (), "rail_weekend": (),
             "rail_weekday_station": (), "rail_weekend_station": (),
@@ -2174,6 +2234,23 @@ else:
             only_tables=_page_tables,
             with_last_completed=True,
         )
+
+        # Separate Saturday / Sunday goals: only projects with the setting ON, and only
+        # on the pages that show them (Saturday, Sunday, and the counts on Weekend).
+        sat_sun_active = sat_sun_goals_enabled(st.session_state.get("selected_project"))
+        sat_sun_frames = {}
+        if sat_sun_active and current_page in ("saturday", "sunday", "weekend"):
+            if current_page == "weekend":
+                _sat_sun_days, _sat_sun_tables = ("SAT", "SUN"), ("wkend_comparison",)
+            else:
+                _sat_sun_days = (SAT_SUN_PAGE_KEYS[current_page],)
+                _sat_sun_tables = ("wkend_comparison", "wkend_dir_comparison", "wkend_time_data")
+            for _ss_day in _sat_sun_days:
+                sat_sun_frames[_ss_day] = fetch_dataframes_from_snowflake(
+                    st.session_state["cache_key"],
+                    only_tables=_sat_sun_tables,
+                    table_prefix=SAT_SUN_TABLE_PREFIXES[_ss_day],
+                )
 
         # Rail pages:
         # - Oahu-style: sibling "{bus} RAIL" schema, separate Sync Rail
@@ -2301,6 +2378,8 @@ else:
             "🏠︎   Home": "main",
             "🗓︎   WEEKDAY-OVERALL": "weekday",
             "☀︎   WEEKEND-OVERALL": "weekend",
+            "☀︎   SATURDAY-OVERALL": "saturday",
+            "☀︎   SUNDAY-OVERALL": "sunday",
             "🕒  Time Of Day Details": "timedetails",
             "🗺️  Location Maps": "location_maps",
             "⤓    LOW RESPONSE QUESTIONS": "low_response_questions_tab",
@@ -3096,6 +3175,10 @@ else:
             if hide_weekend:
                 menu_items = [item for item in menu_items if item not in WEEKEND_MENU_LABELS]
 
+            if sat_sun_active and "☀︎   WEEKEND-OVERALL" in menu_items:
+                _we_at = menu_items.index("☀︎   WEEKEND-OVERALL") + 1
+                menu_items[_we_at:_we_at] = [m for m in SAT_SUN_MENU_ITEMS if m not in menu_items]
+
             if rail_project_name:
                 for rail_item in RAIL_MENU_ITEMS:
                     if rail_item not in menu_items:
@@ -3126,6 +3209,16 @@ else:
                 current_page in RAIL_PAGE_KEYS
                 or st.session_state.get("selected_page") in RAIL_MENU_ITEMS
                 or st.session_state.get("sidebar_menu") in RAIL_MENU_ITEMS
+            ):
+                st.session_state.selected_page = "🏠︎   Home"
+                st.session_state.sidebar_menu = "🏠︎   Home"
+                st.query_params["page"] = "main"
+                st.rerun()
+
+            if not sat_sun_active and (
+                current_page in SAT_SUN_PAGE_KEYS
+                or st.session_state.get("selected_page") in SAT_SUN_MENU_ITEMS
+                or st.session_state.get("sidebar_menu") in SAT_SUN_MENU_ITEMS
             ):
                 st.session_state.selected_page = "🏠︎   Home"
                 st.session_state.sidebar_menu = "🏠︎   Home"
@@ -3213,9 +3306,12 @@ else:
                 st.rerun()
 
             def on_dashboard_change():
-                # Called when dashboard dropdown changes
+                # Called when dashboard dropdown changes. Navigate whenever the chosen page
+                # is not the page being shown (e.g. Home picked while on Edit Project Configs).
                 new_val = st.session_state.sidebar_menu
-                if new_val != st.session_state.selected_page:
+                if not new_val:
+                    return
+                if new_val != st.session_state.selected_page or get_page_key(new_val) != current_page:
                     st.session_state.selected_page = new_val
                     if "selected_management_page" in st.session_state:
                         del st.session_state.selected_management_page
@@ -3225,12 +3321,21 @@ else:
             if not has_project_data and not rail_has_data:
                 st.warning("No data available for the selected project yet. Please check back later or run sync.")
             else:
-                st.session_state.sidebar_menu = st.session_state.selected_page
+                # On a dashboard page the dropdown shows that page. On admin pages (Edit Project
+                # Configs, File Management, ...) it shows a placeholder instead of "Home", so
+                # choosing Home is a real change and actually goes Home.
+                _on_menu_page = (
+                    not is_management_page
+                    and st.session_state.selected_page in menu_items
+                    and get_page_key(st.session_state.selected_page) == current_page
+                )
+                st.session_state.sidebar_menu = st.session_state.selected_page if _on_menu_page else None
                 st.selectbox(
                     "Dashboard page selector",
                     menu_items,
                     key="sidebar_menu",
                     label_visibility="collapsed",
+                    placeholder="Go to a dashboard page…",
                     on_change=on_dashboard_change,
                 )
 
@@ -3933,8 +4038,12 @@ else:
                 st.query_params["page"] = "main"
                 st.rerun()
 
-        def weekend_page():
-            st.title("Weekend OverAll Data")
+        def _render_weekend_overall(wkend_dir_df, wkend_time_df, wkend_df, title="Weekend OverAll Data", day_counts=None):
+            """Weekend page layout. Also used by the Saturday / Sunday pages with their own tables."""
+            st.title(title)
+            if day_counts:
+                for _col, (_label, _n) in zip(st.columns(len(day_counts)), day_counts.items()):
+                    _col.metric(f"{_label} Records", f"{_n:,}" if _n is not None else "Awaiting Data")
             day_column_present = check_all_characters_present(wkend_dir_df, ["day"])
             route_level_day_column_present = check_all_characters_present(wkend_df, ["day"])
             if 'uta' in selected_project:
@@ -4011,6 +4120,33 @@ else:
             if st.button("Home Page"):
                 st.query_params["page"] = "main"
                 st.rerun()
+
+        def weekend_page():
+            # Projects with separate Saturday / Sunday goals also show both counts here.
+            _day_counts = None
+            if sat_sun_active:
+                _day_counts = {
+                    "Saturday": _survey_total((sat_sun_frames.get("SAT") or {}).get("wkend_df")),
+                    "Sunday": _survey_total((sat_sun_frames.get("SUN") or {}).get("wkend_df")),
+                }
+            _render_weekend_overall(
+                wkend_dir_df, wkend_time_df, wkend_df, "Weekend OverAll Data", day_counts=_day_counts
+            )
+
+        def sat_sun_page(day_code):
+            """Saturday or Sunday page: the Weekend layout with that day's own goals and surveys."""
+            label = "Saturday" if day_code == "SAT" else "Sunday"
+            frames = sat_sun_frames.get(day_code) or {}
+            if not _frame_loaded(frames, "wkend_dir_df"):
+                st.title(f"{label} OverAll Data")
+                st.info(f"No {label} data yet. Run **Sync** to load the {label} goals and surveys.")
+                return
+            _render_weekend_overall(
+                frames["wkend_dir_df"],
+                frames.get("wkend_time_df", pd.DataFrame()),
+                frames.get("wkend_df", pd.DataFrame()),
+                f"{label} OverAll Data",
+            )
 
         # if "page_type" not in st.session_state:
         #     st.session_state["page_type"] = "weekday"  # Default page
@@ -7332,10 +7468,10 @@ else:
             
             # ---- Project selection ----
             available_projects = sorted(projects.keys())
+            _default_to_current_project("file_mgmt_project_select", available_projects)
             selected_project = st.selectbox(
                 "Select Project",
                 options=available_projects,
-                index=0 if available_projects else None,
                 key="file_mgmt_project_select",
                 on_change=clear_file_uploader
             )
@@ -7709,10 +7845,10 @@ else:
             projects = filter_frontend_projects(refresh_projects())
 
             available_projects = sorted(projects.keys())
+            _default_to_current_project("demographic_setup_project", available_projects)
             selected_project = st.selectbox(
                 "Select Project",
                 options=available_projects,
-                index=0 if available_projects else None,
                 key="demographic_setup_project"
             )
             if not selected_project:
@@ -8027,6 +8163,7 @@ else:
             existing_projects = list(get_frontend_projects().keys())
             if existing_projects:
                 with st.expander("Project-specific client signup URLs", expanded=False):
+                    _default_to_current_project("client_signup_project_selector", existing_projects)
                     selected_for_link = st.selectbox(
                         "Choose a project",
                         sorted(existing_projects),
@@ -8064,6 +8201,13 @@ else:
                     _created_rail[1],
                     f"Open **{_created_rail[0]}** and press **Sync** to load the bus and rail pages. 🚆",
                 )
+            _created_sat_sun = st.session_state.pop("create_sat_sun_check", None)
+            if _created_sat_sun:
+                st.markdown(f"**Saturday / Sunday Goals check for {_created_sat_sun[0]}**")
+                _render_sat_sun_cr_check(
+                    _created_sat_sun[1],
+                    f"Open **{_created_sat_sun[0]}** and press **Sync** to load the Saturday and Sunday pages. 📅",
+                )
 
             with st.form("add_project_form"):
                 st.caption("All fields in this form are required (trim spaces before save).")
@@ -8098,6 +8242,18 @@ else:
                         "When ON, one Sync loads bus and rail pages into this project "
                         "(no separate RAIL project card). Requires CR rail sheets. "
                         "The CR is checked for them when you save."
+                    ),
+                )
+
+                st.markdown("---")
+                st.markdown("**Saturday / Sunday Goals**")
+                create_sat_sun_goals = st.toggle(
+                    "Separate Saturday / Sunday goals",
+                    value=False,
+                    key="create_sat_sun_goals",
+                    help=(
+                        "When ON, Sync also builds Saturday and Sunday pages from the CR's DAY "
+                        "column (SAT / SUN) on the weekend sheets. The CR is checked when you save."
                     ),
                 )
 
@@ -8261,6 +8417,7 @@ else:
                     """)
                     ensure_project_configs_elvis_project_name_column(cur)
                     ensure_project_configs_rail_station_goals_column(cur)
+                    ensure_project_configs_sat_sun_goals_column(cur)
 
                     duplicate_check_query = f"""
                         SELECT
@@ -8303,9 +8460,10 @@ else:
                             CR_FILE_NAME,
                             KINGELVIS_FILE_NAME,
                             ELVIS_PROJECT_NAME,
-                            RAIL_STATION_GOALS
+                            RAIL_STATION_GOALS,
+                            SAT_SUN_GOALS
                         )
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     """
                     cur.execute(
                         query,
@@ -8321,6 +8479,7 @@ else:
                             kingelvis_file,
                             elvis_project_name,
                             bool(create_rail_station_goals),
+                            bool(create_sat_sun_goals),
                         ),
                     )
                     new_signup_url = app_public_url(
@@ -8591,6 +8750,8 @@ else:
                     if create_rail_station_goals:
                         # Shown above the form after the rerun below.
                         st.session_state["create_rail_check"] = (project_name, cr_file)
+                    if create_sat_sun_goals:
+                        st.session_state["create_sat_sun_check"] = (project_name, cr_file)
                     st.success("✅ Project added successfully")
                     st.balloons()  # celebratory balloons on success
                     time.sleep(2)  # small delay to show success message before rerun
@@ -8645,6 +8806,7 @@ else:
                 )
                 ensure_project_configs_elvis_project_name_column(cur)
                 ensure_project_configs_rail_station_goals_column(cur)
+                ensure_project_configs_sat_sun_goals_column(cur)
 
                 cur.execute(
                     f"""
@@ -8660,7 +8822,8 @@ else:
                         pc.KINGELVIS_FILE_NAME,
                         pc.ELVIS_PROJECT_NAME,
                         COALESCE(pc.IS_ACTIVE, TRUE) AS IS_ACTIVE,
-                        COALESCE(pc.RAIL_STATION_GOALS, FALSE) AS RAIL_STATION_GOALS
+                        COALESCE(pc.RAIL_STATION_GOALS, FALSE) AS RAIL_STATION_GOALS,
+                        COALESCE(pc.SAT_SUN_GOALS, FALSE) AS SAT_SUN_GOALS
                     FROM {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS pc
                     ORDER BY pc.PROJECT_NAME
                     """
@@ -8699,6 +8862,7 @@ else:
                         "ELVIS_PROJECT_NAME": r[9] or "",
                         "IS_ACTIVE": bool(r[10]),
                         "RAIL_STATION_GOALS": bool(r[11]),
+                        "SAT_SUN_GOALS": bool(r[12]),
                     }
                     for r in rows
                 }
@@ -8708,6 +8872,7 @@ else:
                 return
             project_names = list(project_map.keys())
 
+            _default_to_current_project("edit_project_configs_selected_project", project_names)
             selected_project_name = st.selectbox(
                 "Select Project",
                 project_names,
@@ -9019,6 +9184,29 @@ else:
                     st.rerun()
             st.markdown("---")
 
+            # Same pattern as Rail Station Goals: outside the form so the CR check runs right away.
+            st.markdown("**Saturday / Sunday Goals**")
+            sat_sun_goals = st.toggle(
+                "Separate Saturday / Sunday goals",
+                value=bool(selected.get("SAT_SUN_GOALS")),
+                key=f"edit_sat_sun_goals_{selected_project_name}",
+                help=(
+                    "When ON, Sync also builds Saturday and Sunday pages from the CR's DAY column "
+                    "(SAT / SUN) on the weekend sheets. The Weekend page stays as the combined "
+                    "summary. Leave OFF for projects with one weekend goal."
+                ),
+            )
+            if sat_sun_goals:
+                _render_sat_sun_cr_check(
+                    _normalize_required_xlsx(selected["CR_FILE_NAME"]),
+                    "Click **Save Configuration Changes**, then press **Sync** on the "
+                    "project to load the Saturday and Sunday pages. 📅",
+                )
+                if st.button("Re-check CR", key="edit_recheck_sat_sun_cr"):
+                    _cached_sat_sun_status.clear()
+                    st.rerun()
+            st.markdown("---")
+
             with st.form("edit_project_configs_form"):
                 st.caption("All editable fields are required (trim spaces before save).")
                 st.text_input("Project Name", value=selected_project_name, disabled=True)
@@ -9185,6 +9373,7 @@ else:
                     cur = conn.cursor()
 
                     ensure_project_configs_rail_station_goals_column(cur)
+                    ensure_project_configs_sat_sun_goals_column(cur)
                     cur.execute(
                         f"""
                         UPDATE {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS
@@ -9197,7 +9386,8 @@ else:
                             CR_FILE_NAME = %s,
                             KINGELVIS_FILE_NAME = %s,
                             ELVIS_PROJECT_NAME = %s,
-                            RAIL_STATION_GOALS = %s
+                            RAIL_STATION_GOALS = %s,
+                            SAT_SUN_GOALS = %s
                         WHERE UPPER(PROJECT_NAME) = UPPER(%s)
                         """,
                         (
@@ -9210,6 +9400,7 @@ else:
                             kingelvis_file,
                             elvis_project_name,
                             bool(rail_station_goals),
+                            bool(sat_sun_goals),
                             selected_project_name,
                         ),
                     )
@@ -9265,6 +9456,9 @@ else:
                     notes.append(
                         "rail station goals ON" if rail_station_goals else "rail station goals OFF"
                     )
+                    notes.append(
+                        "Saturday / Sunday goals ON" if sat_sun_goals else "Saturday / Sunday goals OFF"
+                    )
 
                     conn.commit()
                     refresh_projects()
@@ -9272,6 +9466,7 @@ else:
                     # Keep the cached CR check unless the CR file itself changed.
                     if cr_file != _normalize_required_xlsx(selected["CR_FILE_NAME"]):
                         _cached_rail_cr_status.clear()
+                        _cached_sat_sun_status.clear()
                     # Saved values become the new baseline (no DB reload needed on rerun).
                     st.session_state["edit_cfg_saved_state"] = {
                         "project": selected_project_name,
@@ -9737,6 +9932,13 @@ else:
                 "weekday_station": (wkday_stationwise_df, "Download Weekday Station CR", "weekday_station_cr"),
                 "weekend_station": (wkend_stationwise_df, "Download Weekend Station CR", "weekend_station_cr"),
             }
+            for _ss_page, _ss_day in SAT_SUN_PAGE_KEYS.items():
+                _ss_dir = (sat_sun_frames.get(_ss_day) or {}).get("wkend_dir_df")
+                if isinstance(_ss_dir, pd.DataFrame) and len(_ss_dir.columns):
+                    _ss_label = "Saturday" if _ss_day == "SAT" else "Sunday"
+                    cr_direction_exports[_ss_page] = (
+                        _ss_dir, f"Download {_ss_label} Direction CR", f"{_ss_page}_direction_cr"
+                    )
             if current_page in cr_direction_exports:
                 export_source, export_label, export_stem = cr_direction_exports[current_page]
                 export_df = direction_comparison_export_frame(export_source)
@@ -9767,7 +9969,7 @@ else:
             if not client_view_active and current_page not in RAIL_PAGE_KEYS:
                 # Raw data is loaded only when asked for (it used to be downloaded and
                 # turned into a CSV on every click, costing time and server RAM).
-                if current_page == "weekend":
+                if current_page == "weekend" or current_page in SAT_SUN_PAGE_KEYS:
                     _raw_table, _raw_label, _raw_key = "wkend_raw", "Weekend", "weekend"
                 else:
                     _raw_table, _raw_label, _raw_key = "wkday_raw", "Weekday", "weekday"
@@ -9881,6 +10083,8 @@ else:
             weekday_page()
         elif current_page == "weekend":
             weekend_page()
+        elif current_page in SAT_SUN_PAGE_KEYS:
+            sat_sun_page(SAT_SUN_PAGE_KEYS[current_page])
         elif current_page=='timedetails':
             time_details(detail_df)
         elif current_page == "dailytotals":

@@ -295,11 +295,38 @@ def ensure_project_configs_rail_station_goals_column(cur):
         raise
 
 
+def ensure_project_configs_sat_sun_goals_column(cur):
+    """
+    Add SAT_SUN_GOALS to PROJECT_CONFIGS when missing.
+    Default FALSE keeps every existing project on the normal Weekday / Weekend setup.
+    When TRUE (e.g. TULSA), Sync also writes separate Saturday and Sunday tables
+    from the CR's DAY column on the weekend sheets.
+    """
+    try:
+        cur.execute(
+            f"ALTER TABLE {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS "
+            f"ADD COLUMN IF NOT EXISTS SAT_SUN_GOALS BOOLEAN DEFAULT FALSE"
+        )
+    except Exception as e:
+        low = str(e).lower()
+        if (
+            "already exists" in low
+            or "duplicate column" in low
+            or "already contains" in low
+            or "ambiguous column name" in low
+        ):
+            return
+        if "does not exist" in low and "table" in low:
+            return
+        raise
+
+
 def load_projects_from_db():
     conn = create_snowflake_connection()
     cur = conn.cursor()
     ensure_project_configs_elvis_project_name_column(cur)
     ensure_project_configs_rail_station_goals_column(cur)
+    ensure_project_configs_sat_sun_goals_column(cur)
 
     query = f"""
     SELECT
@@ -313,7 +340,8 @@ def load_projects_from_db():
         pc.CR_FILE_NAME,
         pc.KINGELVIS_FILE_NAME,
         pc.ELVIS_PROJECT_NAME,
-        COALESCE(pc.RAIL_STATION_GOALS, FALSE) AS RAIL_STATION_GOALS
+        COALESCE(pc.RAIL_STATION_GOALS, FALSE) AS RAIL_STATION_GOALS,
+        COALESCE(pc.SAT_SUN_GOALS, FALSE) AS SAT_SUN_GOALS
     FROM {APP_CONFIG_SCHEMA}.PROJECT_CONFIGS pc
     WHERE pc.IS_ACTIVE = TRUE
     """
@@ -321,7 +349,8 @@ def load_projects_from_db():
     projects = {}
     for row in cur.fetchall():
         (project, schema, elvis_db, elvis_table, main_db, main_table,
-         details_file, cr_file, king_file, elvis_project_name, rail_station_goals) = row
+         details_file, cr_file, king_file, elvis_project_name, rail_station_goals,
+         sat_sun_goals) = row
         slug = (elvis_project_name or "").strip() if elvis_project_name is not None else ""
         projects[project] = {
             "schema": schema,
@@ -336,6 +365,7 @@ def load_projects_from_db():
             },
             "elvis_project_name": slug or None,
             "rail_station_goals": bool(rail_station_goals),
+            "sat_sun_goals": bool(sat_sun_goals),
         }
 
     # Load time period config from PROJECT_TIME_PERIODS + PROJECT_TIME_MAPPING (if tables exist)
@@ -884,13 +914,120 @@ def missing_rail_cr_sheets(bucket_name, cr_file_key, s3_client=None):
     return rail_cr_sheet_status(bucket_name, cr_file_key, s3_client)["missing"]
 
 
+# --- Separate Saturday / Sunday goals (PROJECT_CONFIGS.SAT_SUN_GOALS) ----------------
+# Only projects with the setting ON use any of this. Everyone else keeps the normal
+# Weekday / Weekend tables exactly as before.
+SAT_SUN_TABLE_PREFIXES = {"SAT": "sat_", "SUN": "sun_"}
+SAT_SUN_SURVEY_DAY = {"SAT": "Saturday", "SUN": "Sunday"}
+
+
+def sat_sun_goals_enabled(project_name) -> bool:
+    """True when Edit Project Configs has 'Separate Saturday / Sunday goals' ON."""
+    if not project_name or is_rail_project(project_name):
+        return False
+    cfg = PROJECTS.get(project_name) or {}
+    return bool(cfg.get("sat_sun_goals"))
+
+
+def _cr_day_code(value):
+    """SAT / SUN from a CR DAY cell ('SAT', 'Sat', 'Saturday', ...); None otherwise."""
+    text = str(value or "").strip().upper()
+    if text.startswith("SAT"):
+        return "SAT"
+    if text.startswith("SUN"):
+        return "SUN"
+    return None
+
+
+def _cr_day_column(cr_df):
+    """Name of the CR's DAY column (case-insensitive), or None."""
+    if cr_df is None or not hasattr(cr_df, "columns"):
+        return None
+    for col in cr_df.columns:
+        if str(col).strip().upper() == "DAY":
+            return col
+    return None
+
+
+def split_weekend_cr_by_day(cr_df):
+    """{'SAT': rows, 'SUN': rows} from a weekend CR sheet with a DAY column (copies)."""
+    day_col = _cr_day_column(cr_df)
+    out = {}
+    if day_col is None:
+        return out
+    codes = cr_df[day_col].apply(_cr_day_code)
+    for day in SAT_SUN_TABLE_PREFIXES:
+        out[day] = cr_df[codes == day].copy()
+    return out
+
+
+def combine_weekend_cr_days(cr_df):
+    """
+    One row per LS_NAME_CODE for the combined Weekend: Saturday + Sunday goals added.
+
+    A route that runs on both days has the same code twice (one SAT row, one SUN row).
+    Left as-is, the Weekend page lists it twice and a survey matches both rows.
+    """
+    day_col = _cr_day_column(cr_df)
+    if day_col is None or "LS_NAME_CODE" not in cr_df.columns or cr_df.empty:
+        return cr_df
+    if not cr_df["LS_NAME_CODE"].duplicated().any():
+        return cr_df
+    goal_cols = [
+        c for c in cr_df.columns
+        if str(c).strip() in {"0", "1", "2", "3", "4", "5", "Direction Total", "LS_ROUTELEVEL", "ROUTE_TOTAL"}
+    ]
+    work = cr_df.copy()
+    for c in goal_cols:
+        work[c] = pd.to_numeric(work[c], errors="coerce")
+    keyed = work[work["LS_NAME_CODE"].notna()]
+    unkeyed = work[work["LS_NAME_CODE"].isna()]
+    agg = {c: "first" for c in work.columns if c != "LS_NAME_CODE"}
+    for c in goal_cols:
+        agg[c] = lambda s: s.sum(min_count=1)
+    combined = keyed.groupby("LS_NAME_CODE", sort=False, as_index=False).agg(agg)
+    combined = combined[list(work.columns)]
+    return pd.concat([combined, unkeyed], ignore_index=True)
+
+
+def weekend_day_split_status(bucket_name, cr_file_key, s3_client=None):
+    """
+    Check the CR's WkEND-Overall sheet for a DAY column with SAT / SUN rows.
+    Returns {"file_found", "has_day_column", "sat_rows", "sun_rows", "error"}.
+    """
+    status = {"file_found": False, "has_day_column": False, "sat_rows": 0, "sun_rows": 0, "error": None}
+    if not bucket_name or not cr_file_key:
+        status["error"] = "No S3 bucket or CR file name configured."
+        return status
+    client = s3_client or boto3.client(
+        "s3",
+        aws_access_key_id=os.getenv("aws_access_key_id"),
+        aws_secret_access_key=os.getenv("aws_secret_access_key"),
+    )
+    try:
+        body = client.get_object(Bucket=bucket_name, Key=cr_file_key)["Body"].read()
+        overall = pd.read_excel(BytesIO(body), sheet_name="WkEND-Overall")
+    except Exception as exc:
+        status["error"] = str(exc)
+        return status
+    status["file_found"] = True
+    day_col = _cr_day_column(overall)
+    if day_col is None:
+        return status
+    status["has_day_column"] = True
+    codes = overall[day_col].apply(_cr_day_code)
+    status["sat_rows"] = int((codes == "SAT").sum())
+    status["sun_rows"] = int((codes == "SUN").sum())
+    return status
+
+
 def _prefix_table_info(table_info, table_prefix):
     if not table_prefix:
         return table_info
     return {sheet: f"{table_prefix}{name}" for sheet, name in table_info.items()}
 
 
-def sync_cr_goals_only(project, schema, table_prefix=None, force_rail_sheets=False):
+def sync_cr_goals_only(project, schema, table_prefix=None, force_rail_sheets=False, weekend_day=None):
     """
     Load CR goals into Snowflake when Pilot has no usable survey records.
     Does not change cleaning filters; only runs when the normal survey path
@@ -947,6 +1084,19 @@ def sync_cr_goals_only(project, schema, table_prefix=None, force_rail_sheets=Fal
         wkend_overall_df.dropna(subset=["LS_NAME_CODE"], inplace=True)
     if wkday_overall_df is not None and "LS_NAME_CODE" in wkday_overall_df.columns:
         wkday_overall_df.dropna(subset=["LS_NAME_CODE"], inplace=True)
+
+    # Separate Saturday / Sunday goals (setting ON only; other projects skip this).
+    if not use_rail_sheets and sat_sun_goals_enabled(project):
+        if weekend_day:
+            # One day's goals only (sat_ / sun_ tables).
+            wkend_overall_df = split_weekend_cr_by_day(wkend_overall_df).get(
+                weekend_day, wkend_overall_df.iloc[0:0].copy()
+            )
+            wkend_route_df = split_weekend_cr_by_day(wkend_route_df).get(weekend_day, wkend_route_df)
+        else:
+            # Combined Weekend: a route on both days becomes one row (SAT + SUN goals).
+            wkend_overall_df = combine_weekend_cr_days(wkend_overall_df)
+            wkend_route_df = combine_weekend_cr_days(wkend_route_df)
 
     # Empty survey frame with columns required by existing CR builders.
     time_col = "Time_ONCode"
@@ -1161,6 +1311,11 @@ def sync_cr_goals_only(project, schema, table_prefix=None, force_rail_sheets=Fal
         dataframes["WkEND Stationwise Comparison"] = wkend_dir_out.copy()
         table_info["WkDAY Stationwise Comparison"] = "wkday_stationwise_comparison"
         table_info["WkEND Stationwise Comparison"] = "wkend_stationwise_comparison"
+
+    if weekend_day:
+        # Saturday / Sunday pass: only that day's weekend tables (sat_ / sun_ prefix).
+        keep = {"WkEND Route DIR Comparison", "WkEND Route Comparison", "WkEND Time Data"}
+        table_info = {k: v for k, v in table_info.items() if k in keep}
 
     dtype_mapping = {
         "object": "VARCHAR",
@@ -1422,6 +1577,9 @@ def fetch_and_process_data(project, schema, table_prefix=None, source_frames=Non
                         table_prefix=CATS_RAIL_TABLE_PREFIX,
                         force_rail_sheets=True,
                     )
+            if not table_prefix and sat_sun_goals_enabled(project):
+                for _day, _day_prefix in SAT_SUN_TABLE_PREFIXES.items():
+                    sync_cr_goals_only(project, schema, table_prefix=_day_prefix, weekend_day=_day)
             return "CR_GOALS_ONLY"
         # Rename route surveyed column
         if route_surveyed_code:
@@ -2049,7 +2207,31 @@ def fetch_and_process_data(project, schema, table_prefix=None, source_frames=Non
 
     if wkday_overall_df is not None and 'LS_NAME_CODE' in wkday_overall_df.columns:
         wkday_overall_df.dropna(subset=['LS_NAME_CODE'], inplace=True)
- 
+
+    # Separate Saturday / Sunday goals: setting ON + CR weekend sheets have a DAY column.
+    # Every other project skips this block and keeps the normal Weekend exactly as before.
+    sat_sun_cr = None
+    if (
+        not table_prefix
+        and sat_sun_goals_enabled(project)
+        and not is_rail_project(project)
+        and _cr_day_column(wkend_overall_df) is not None
+    ):
+        _overall_by_day = split_weekend_cr_by_day(wkend_overall_df)
+        _route_by_day = split_weekend_cr_by_day(wkend_route_df)
+        sat_sun_cr = {
+            day: (_overall_by_day.get(day), _route_by_day.get(day, wkend_route_df.copy()))
+            for day in SAT_SUN_TABLE_PREFIXES
+        }
+        wkend_overall_df = combine_weekend_cr_days(wkend_overall_df)
+        wkend_route_df = combine_weekend_cr_days(wkend_route_df)
+        print(
+            f"Saturday/Sunday goals for {project}: "
+            + ", ".join(f"{d} {len(o) if o is not None else 0} CR rows" for d, (o, _) in sat_sun_cr.items())
+        )
+    elif not table_prefix and sat_sun_goals_enabled(project):
+        print(f"Saturday/Sunday goals ON for {project}, but WkEND-Overall has no DAY column; skipped.")
+
     time_period_config = get_time_period_config(project)
     # Prefer matched stop id for station-level rail Collect (Skyline).
     if is_rail_project(project):
@@ -3105,6 +3287,70 @@ def fetch_and_process_data(project, schema, table_prefix=None, source_frames=Non
             'LAST SURVEY DATE': 'last_survey_date',
         }
 
+
+    # Separate Saturday / Sunday tables (setting ON only). Same steps, in the same
+    # order, as the Weekend tables above, using the surveys already cleaned here:
+    # no second MySQL download and no repeat alert emails.
+    if sat_sun_cr:
+        _day_col = "Day" if (weekend_df is not None and "Day" in weekend_df.columns) else None
+        for _day, (_day_overall, _day_route) in sat_sun_cr.items():
+            _day_prefix = SAT_SUN_TABLE_PREFIXES[_day]
+            if _day_overall is None:
+                continue
+            _day_surveys = (
+                weekend_df[weekend_df[_day_col].astype(str).str.strip() == SAT_SUN_SURVEY_DAY[_day]].copy()
+                if _day_col else weekend_df.iloc[0:0].copy()
+            )
+            try:
+                _day_time = create_time_value_df_with_display(
+                    _day_overall, _day_surveys, time_column, project, time_period_config
+                )
+                _day_dir = create_route_direction_level_df(
+                    _day_overall, _day_surveys, time_column, project, time_period_config
+                )
+                _day_comp = copy.deepcopy(create_route_level_df(
+                    _day_overall, _day_route, _day_surveys, time_column, project, time_period_config
+                ))
+                if not _day_comp.empty:
+                    for index, row in _day_comp.iterrows():
+                        _day_comp.loc[index, 'Total_DIFFERENCE'] = math.ceil(max(0, (row['CR_Total'] - row['DB_Total'])))
+                else:
+                    _day_comp['Total_DIFFERENCE'] = 0
+                if rename_dict:
+                    _day_comp.rename(columns={**rename_dict,
+                        'CR_Overall_Goal': 'Route Level Goal',
+                        'DB_Total': '# of Surveys',
+                        'Overall_Goal_DIFFERENCE': 'Remaining'}, inplace=True)
+                    _day_dir.rename(columns=rename_dict, inplace=True)
+                    _day_comp = apply_cr_sort(add_route_names(_day_comp))
+                    _day_dir = apply_cr_sort(add_route_names(_day_dir))
+                    try:
+                        _day_comp = _day_comp.merge(
+                            detail_df_xfers[['ETC_ROUTE_ID', 'ETC_ROUTE_NAME']],
+                            left_on='ROUTE_SURVEYEDCode',
+                            right_on='ETC_ROUTE_ID',
+                            how='left'
+                        )
+                        _day_comp.rename(columns={'ETC_ROUTE_NAME': 'ROUTE_SURVEYED'}, inplace=True)
+                        _day_comp.drop(columns=['ETC_ROUTE_ID'], inplace=True)
+                    except NameError as e:
+                        print(f"{_day} comparison route-name merge skipped: {e}")
+                _drop = ['CR_Total', 'Total_DIFFERENCE']
+                _day_label = SAT_SUN_SURVEY_DAY[_day].upper()
+                dataframes[f'{_day_label} Route DIR Comparison'] = _day_dir.drop(
+                    columns=[c for c in _drop if c in _day_dir.columns]
+                )
+                dataframes[f'{_day_label} Route Comparison'] = _day_comp.drop(
+                    columns=[c for c in _drop if c in _day_comp.columns]
+                )
+                dataframes[f'{_day_label} Time Data'] = _day_time
+                table_info[f'{_day_label} Route DIR Comparison'] = f'{_day_prefix}wkend_dir_comparison'
+                table_info[f'{_day_label} Route Comparison'] = f'{_day_prefix}wkend_comparison'
+                table_info[f'{_day_label} Time Data'] = f'{_day_prefix}wkend_time_data'
+                print(f"{_day_label}: {len(_day_surveys)} surveys, {len(_day_comp)} routes, {len(_day_dir)} directions")
+            except Exception as _day_exc:
+                # Never let the Saturday/Sunday extra break the normal Sync.
+                print(f"{_day_label if '_day_label' in locals() else _day} tables skipped: {_day_exc}")
 
     # Call the function. A CATS rail pass prefixes every table so the
     # bus tables already written in this schema are left in place.

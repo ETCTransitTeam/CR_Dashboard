@@ -352,6 +352,11 @@ def render_cs_setup_page(projects):
     if not names:
         st.warning("No projects available.")
         return
+    # Open on the project the user is working in (again after a sidebar project switch).
+    current = st.session_state.get("selected_project")
+    if current in names and st.session_state.get("_cs_setup_project_follows") != current:
+        st.session_state["cs_setup_project"] = current
+        st.session_state["_cs_setup_project_follows"] = current
     project = st.selectbox("Select Project", names, key="cs_setup_project")
     project_config = projects.get(project) or {}
     details_key = (project_config.get("files") or {}).get("details")
